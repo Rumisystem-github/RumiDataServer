@@ -70,6 +70,18 @@ public class Main {
 			)
 		);
 
+		//V2
+		SQLMigrationer.add(
+			//リンクの処理中である！
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `IS_PROCESSED` BOOLEAN NOT NULL DEFAULT FALSE COMMENT '処理済み' AFTER `FILE`;")
+		);
+
+		//V3
+		SQLMigrationer.add(
+			//NULL許可
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` MODIFY `FILE` BIGINT NULL COMMENT 'ファイルID';")
+		);
+
 		try {
 			SQLMigrationer.migration("DATA");
 		} catch (Exception ex) {
