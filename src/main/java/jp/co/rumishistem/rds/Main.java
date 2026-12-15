@@ -1,9 +1,9 @@
 package jp.co.rumishistem.rds;
 
 import java.io.IOException;
-
-import su.rumishistem.rumi_java_logger.RumiJavaLogger;
-import su.rumishistem.rumi_java_logger.SeverityLevel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.UUID;
 import su.rumishistem.rumi_java_logger.*;
 import su.rumishistem.rumi_java_sql.*;
 import su.rumishistem.rumi_java_sql.Migration.*;
@@ -28,6 +28,14 @@ public class Main {
 		);
 
 		sql_migration();
+
+		try {
+			UUID id = Filer.upload_prepare("test", UUID.randomUUID().toString() + ".png");
+			Filer.upload_add(id, Files.readAllBytes(Path.of("/home/rumisan/Pictures/ミント色の夏服猫娘キャラクターシート.png")));
+			Filer.upload_end(id);
+		} catch (Exception ex) {
+			ex.printStackTrace();
+		}
 	}
 
 	private static void sql_migration() {

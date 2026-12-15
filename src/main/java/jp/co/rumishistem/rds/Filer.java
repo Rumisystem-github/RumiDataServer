@@ -80,10 +80,19 @@ public class Filer {
 									file_id, CompressType.None.v, "", path.toFile().length(), hash
 								});
 
-								sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ? WHERE `ID` = ?;", new Object[] { file_id, link_id });
+								sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id, link_id });
+
+								Files.move(path, Config.Dir.Data.resolve(String.valueOf(file_id)));
+
+								Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を処理し、ファイル<" + file_id + ">として新規登録しました");
 							} else {
 								//あるので書き換える
-								sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ? WHERE `ID` = ?;", new Object[] { file_select[0].get("ID").as_long(), link_id });
+								long file_id = file_select[0].get("ID").as_long();
+								sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id, link_id });
+
+								Files.delete(path);
+
+								Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を処理し、ファイル<" + file_id + ">に紐づけました。");
 							}
 
 							sql.commit();
