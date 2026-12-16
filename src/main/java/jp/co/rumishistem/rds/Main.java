@@ -48,6 +48,14 @@ public class Main {
 				S3Server.start();
 			}
 		}).start();
+
+		//公開配信サーバー
+		new Thread(new Runnable() {
+			@Override
+			public void run() {
+				GetServer.start();
+			}
+		}).start();
 	}
 
 	private static void sql_migration() {
@@ -145,7 +153,7 @@ public class Main {
 
 		//V8
 		SQLMigrationer.add(
-			//リンクの公開フラグ。公開配信は別経路（RumiDataServerGet）がこのフラグを見て行う
+			//リンクの公開フラグ。公開配信（GetServer）がこのフラグを見て行う
 			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `IS_PUBLIC` BOOLEAN NOT NULL DEFAULT FALSE COMMENT '公開' AFTER `IS_DELETED`;")
 		);
 

@@ -1,0 +1,430 @@
+package jp.co.rumishistem.rds;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+import jp.co.rumishistem.rds.S3.S3Auth;
+import su.rumishistem.rumi_java_logger.SeverityLevel;
+import su.rumishistem.rumi_java_sql.SQL;
+import su.rumishistem.rumi_java_sql.SQLC;
+import su.rumishistem.rumi_java_sql.SQLValue;
+
+/**
+ * 公開配信サーバー。
+ * http://host:port/バケット名/リンク名 で、IS_PUBLICなリンクだけを配信する。
+ * IS_DELETEDなもの、IS_PUBLICではないもの、存在しないものは全て404（存在を漏らさない）。
+ * アップロード直後の大量アクセスで帯域が死ぬ対策として、
+ * 長期キャッシュ（immutable）・ETag/304・Range・同時接続数制限を持つ。
+ * 同一ファイルへの配信は最大5クライアント（設定可）ずつに絞り、
+ * 1ブロックずつ順番に送るローテーションで公平に回す。溢れた分は待ち行列へ。
+ */
+public class GetServer {
+	private static Semaphore connection_semaphore = new Semaphore(0);
+	private final static ConcurrentHashMap<String, AtomicInteger> ip_connection_map = new ConcurrentHashMap<>();
+
+	private static class LinkInfo {
+		Path path;
+		String mimetype;
+		String cache_control;
+		String content_disposition;
+		String content_encoding;
+		String etag;
+	}
+
+	//同一ファイル配信のローテーション制御
+	private final static ConcurrentHashMap<String, FileScheduler> file_scheduler_map = new ConcurrentHashMap<>();
+
+	private static class FileScheduler {
+		final ArrayList<ClientSlot> active_list = new ArrayList<>();
+		final ArrayList<ClientSlot> waiting_list = new ArrayList<>();
+		ClientSlot current;
+	}
+
+	private static class ClientSlot {
+		final String file_key;
+		final FileScheduler scheduler;
+
+		ClientSlot(String file_key, FileScheduler scheduler) {
+			this.file_key = file_key;
+			this.scheduler = scheduler;
+		}
+	}
+
+	//配信枠を取る。待ち行列が溢れたらnull、待ち時間切れでもnull
+	private static ClientSlot acquire_slot(String file_key) throws InterruptedException {
+		FileScheduler scheduler = file_scheduler_map.computeIfAbsent(file_key, key -> new FileScheduler());
+		ClientSlot slot = new ClientSlot(file_key, scheduler);
+		synchronized (scheduler) {
+			if (scheduler.active_list.size() < Config.Get.MaxClientPerFile && scheduler.waiting_list.isEmpty()) {
+				scheduler.active_list.add(slot);
+				if (scheduler.current == null) scheduler.current = slot;
+				return slot;
+			}
+			if (scheduler.waiting_list.size() >= Config.Get.MaxQueuePerFile) {
+				return null;
+			}
+			scheduler.waiting_list.add(slot);
+			long deadline = System.currentTimeMillis() + Config.Get.QueueTimeoutSec * 1000L;
+			while (scheduler.active_list.contains(slot) == false) {
+				long remain = deadline - System.currentTimeMillis();
+				if (remain <= 0) {
+					scheduler.waiting_list.remove(slot);
+					return null;
+				}
+				scheduler.wait(remain);
+			}
+			return slot;
+		}
+	}
+
+	//自分の番が来るまで待つ
+	private static void wait_turn(ClientSlot slot) throws InterruptedException {
+		FileScheduler scheduler = slot.scheduler;
+		synchronized (scheduler) {
+			while (scheduler.active_list.size() > 1 && scheduler.current != slot) {
+				//番の持ち主が居なくなっていたら番を回す
+				if (scheduler.active_list.contains(scheduler.current) == false) {
+					scheduler.current = scheduler.active_list.get(0);
+					scheduler.notifyAll();
+					continue;
+				}
+				scheduler.wait(1000);
+			}
+		}
+	}
+
+	//1ブロック送り終わったら次のクライアントへ番を渡す
+	private static void pass_turn(ClientSlot slot) {
+		FileScheduler scheduler = slot.scheduler;
+		synchronized (scheduler) {
+			int index = scheduler.active_list.indexOf(slot);
+			if (index >= 0 && scheduler.active_list.size() > 1) {
+				scheduler.current = scheduler.active_list.get((index + 1) % scheduler.active_list.size());
+			}
+			scheduler.notifyAll();
+		}
+	}
+
+	//配信枠を返す。待ち行列の先頭を繰り上げる
+	private static void release_slot(ClientSlot slot) {
+		FileScheduler scheduler = slot.scheduler;
+		synchronized (scheduler) {
+			scheduler.active_list.remove(slot);
+			scheduler.waiting_list.remove(slot);
+			while (scheduler.active_list.size() < Config.Get.MaxClientPerFile && scheduler.waiting_list.isEmpty() == false) {
+				scheduler.active_list.add(scheduler.waiting_list.remove(0));
+			}
+			if (scheduler.active_list.contains(scheduler.current) == false) {
+				if (scheduler.active_list.isEmpty()) {
+					scheduler.current = null;
+				} else {
+					scheduler.current = scheduler.active_list.get(0);
+				}
+			}
+			scheduler.notifyAll();
+			if (scheduler.active_list.isEmpty() && scheduler.waiting_list.isEmpty()) {
+				file_scheduler_map.remove(slot.file_key, scheduler);
+			}
+		}
+	}
+
+	public static void start() {
+		try {
+			Files.createDirectories(Config.Dir.Tmp);
+			Files.createDirectories(Config.Dir.Data);
+
+			connection_semaphore = new Semaphore(Config.Get.MaxConnection);
+
+			HttpServer server = HttpServer.create(new InetSocketAddress(Config.Get.Host, Config.Get.Port), 0);
+			server.createContext("/", new HttpHandler() {
+				@Override
+				public void handle(HttpExchange exchange) throws IOException {
+					handle_request(exchange);
+				}
+			});
+			server.setExecutor(Executors.newCachedThreadPool());
+			server.start();
+			Main.logger.print(SeverityLevel.Ok, "[ GET ] " + Config.Get.Host + ":" + Config.Get.Port + " で待ち受け開始");
+		} catch (Exception ex) {
+			ex.printStackTrace();
+			Main.logger.print(SeverityLevel.Error, "[ GET ] 起動に失敗しました");
+		}
+	}
+
+	private static void handle_request(HttpExchange exchange) {
+		String ip = exchange.getRemoteAddress().getAddress().getHostAddress();
+		AtomicInteger ip_connection = ip_connection_map.computeIfAbsent(ip, key -> new AtomicInteger(0));
+
+		//同時接続数制限。溢れたら即座に429で返す（キューに溜めない）
+		if (connection_semaphore.tryAcquire() == false) {
+			send_status_quiet(exchange, 429);
+			exchange.close();
+			return;
+		}
+		if (ip_connection.incrementAndGet() > Config.Get.MaxConnectionPerIp) {
+			ip_connection.decrementAndGet();
+			connection_semaphore.release();
+			send_status_quiet(exchange, 429);
+			exchange.close();
+			return;
+		}
+
+		try {
+			String method = exchange.getRequestMethod();
+			if (method.equals("GET") == false && method.equals("HEAD") == false) {
+				send_status_quiet(exchange, 405);
+				return;
+			}
+
+			//パスからバケット名とリンク名を取り出す
+			String path = decode_path(exchange.getRequestURI().getRawPath());
+			if (path.startsWith("/")) path = path.substring(1);
+			int slash = path.indexOf('/');
+			if (slash < 0) {
+				send_status_quiet(exchange, 404);
+				return;
+			}
+			String bucket = path.substring(0, slash);
+			String name = path.substring(slash + 1);
+			if (bucket.equals("") || name.equals("")) {
+				send_status_quiet(exchange, 404);
+				return;
+			}
+
+			LinkInfo info = find_public_link(bucket, name);
+			if (info == null || Files.exists(info.path) == false) {
+				send_status_quiet(exchange, 404);
+				return;
+			}
+
+			send_file(exchange, info, method.equals("HEAD"));
+		} catch (Exception ex) {
+			ex.printStackTrace();
+			send_status_quiet(exchange, 500);
+		} finally {
+			ip_connection.decrementAndGet();
+			connection_semaphore.release();
+			exchange.close();
+		}
+	}
+
+	//公開リンクを探す。削除済み・非公開・不存在は全てnull（404）
+	private static LinkInfo find_public_link(String bucket, String name) throws Exception {
+		SQLC sql = SQL.new_connection();
+		try {
+			Map<String, SQLValue>[] select = sql.select_execute(
+				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, "
+				+ "f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, l.`CONTENT_TYPE` AS CONTENT_TYPE, l.`CACHE_CONTROL` AS CACHE_CONTROL, l.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, l.`CONTENT_ENCODING` AS CONTENT_ENCODING "
+				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
+				+ "WHERE l.`BUCKET` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0 AND l.`IS_PUBLIC` = 1;",
+				new Object[] { bucket, name }
+			);
+			if (select.length == 0) return null;
+			Map<String, SQLValue> row = select[0];
+
+			LinkInfo info = new LinkInfo();
+			info.mimetype = "application/octet-stream";
+			if (row.get("MIMETYPE").is_null() == false) info.mimetype = row.get("MIMETYPE").as_string();
+			if (row.get("CONTENT_TYPE").is_null() == false) info.mimetype = row.get("CONTENT_TYPE").as_string();
+			if (row.get("CACHE_CONTROL").is_null() == false) info.cache_control = row.get("CACHE_CONTROL").as_string();
+			if (row.get("CONTENT_DISPOSITION").is_null() == false) info.content_disposition = row.get("CONTENT_DISPOSITION").as_string();
+			if (row.get("CONTENT_ENCODING").is_null() == false) info.content_encoding = row.get("CONTENT_ENCODING").as_string();
+
+			if (row.get("FILE_ID").is_null() == false && bool_value(row.get("PROCESSED"))) {
+				info.path = Config.Dir.Data.resolve(String.valueOf(long_value(row.get("FILE_ID"))));
+				if (row.get("HASH").is_null() == false) info.etag = S3Auth.hex(row.get("HASH").as_byte());
+			} else {
+				//未処理リンクはtmp実体をそのまま配信する（アップロード直後のバースト対策）
+				info.path = Config.Dir.Tmp.resolve(String.valueOf(long_value(row.get("LINK_ID"))));
+			}
+			if (info.etag == null) {
+				//実体のサイズと更新時刻からETagを作る
+				long size = 0;
+				long modified = 0;
+				if (Files.exists(info.path)) {
+					size = Files.size(info.path);
+					modified = Files.getLastModifiedTime(info.path).toMillis();
+				}
+				info.etag = "link-" + long_value(row.get("LINK_ID")) + "-" + size + "-" + modified;
+			}
+			return info;
+		} finally {
+			sql.close();
+		}
+	}
+
+	private static void send_file(HttpExchange exchange, LinkInfo info, boolean head_only) throws Exception {
+		long total = Files.size(info.path);
+		String etag = "\"" + info.etag + "\"";
+
+		//キャッシュ: 保存済みCache-Controlがあれば尊重し、無ければ長期immutable
+		String cache_control = info.cache_control;
+		if (cache_control == null) {
+			cache_control = "public, max-age=" + Config.Get.CacheMaxAge + ", immutable";
+		}
+
+		exchange.getResponseHeaders().set("Content-Type", info.mimetype);
+		exchange.getResponseHeaders().set("Cache-Control", cache_control);
+		if (info.content_disposition != null) exchange.getResponseHeaders().set("Content-Disposition", info.content_disposition);
+		if (info.content_encoding != null) exchange.getResponseHeaders().set("Content-Encoding", info.content_encoding);
+		exchange.getResponseHeaders().set("ETag", etag);
+		exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+		exchange.getResponseHeaders().set("Last-Modified",
+			DateTimeFormatter.RFC_1123_DATE_TIME.withZone(ZoneOffset.UTC).format(last_modified(info.path)));
+
+		//If-None-Matchが一致したら304（本文を送らない）
+		String if_none_match = header_first(exchange, "if-none-match");
+		if (if_none_match != null && (if_none_match.equals(etag) || if_none_match.equals("*"))) {
+			exchange.sendResponseHeaders(304, -1);
+			return;
+		}
+
+		//Range
+		long start = 0;
+		long end = total - 1;
+		boolean range = false;
+		String range_header = header_first(exchange, "range");
+		if (range_header != null && range_header.startsWith("bytes=") && head_only == false) {
+			String spec = range_header.substring("bytes=".length()).trim();
+			int dash = spec.indexOf('-');
+			if (dash >= 0) {
+				try {
+					String start_text = spec.substring(0, dash).trim();
+					String end_text = spec.substring(dash + 1).trim();
+					if (start_text.equals("")) {
+						long suffix = Long.parseLong(end_text);
+						start = Math.max(0, total - suffix);
+					} else {
+						start = Long.parseLong(start_text);
+						if (end_text.equals("") == false) end = Long.parseLong(end_text);
+					}
+					if (start > end || start >= total) {
+						exchange.getResponseHeaders().set("Content-Range", "bytes */" + total);
+						send_status_quiet(exchange, 416);
+						return;
+					}
+					if (end >= total) end = total - 1;
+					range = true;
+				} catch (NumberFormatException ex) {
+					range = false;
+					start = 0;
+					end = total - 1;
+				}
+			}
+		}
+		long length = 0;
+		if (total > 0) length = end - start + 1;
+		if (range) {
+			exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + total);
+		}
+
+		if (head_only) {
+			exchange.getResponseHeaders().set("Content-Length", String.valueOf(total));
+			exchange.sendResponseHeaders(200, -1);
+			return;
+		}
+		//同一ファイルは最大MaxClientPerFileクライアントずつ、1ブロックずつローテーションで送る
+		ClientSlot slot = acquire_slot(info.path.toString());
+		if (slot == null) {
+			//待ち行列が溢れた、または待ち時間切れ
+			exchange.getResponseHeaders().set("Retry-After", "5");
+			send_status_quiet(exchange, 503);
+			return;
+		}
+		try {
+			int status = 200;
+			if (range) status = 206;
+			exchange.sendResponseHeaders(status, length);
+			try (InputStream in = Files.newInputStream(info.path); OutputStream out = exchange.getResponseBody()) {
+				in.skipNBytes(start);
+				byte[] buffer = new byte[Config.Get.BlockSize];
+				long remain = length;
+				while (remain > 0) {
+					int read = in.read(buffer, 0, (int)Math.min(buffer.length, remain));
+					if (read < 0) break;
+					wait_turn(slot);
+					out.write(buffer, 0, read);
+					out.flush();
+					pass_turn(slot);
+					remain -= read;
+				}
+			}
+		} finally {
+			release_slot(slot);
+		}
+	}
+
+	private static Instant last_modified(Path path) {
+		try {
+			return Files.getLastModifiedTime(path).toInstant();
+		} catch (Exception ex) {
+			return Instant.EPOCH;
+		}
+	}
+
+	private static long long_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Number) return ((Number)object).longValue();
+		return Long.parseLong(String.valueOf(object));
+	}
+
+	private static boolean bool_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Boolean) return ((Boolean)object).booleanValue();
+		if (object instanceof Number) return ((Number)object).longValue() != 0;
+		return "1".equals(String.valueOf(object)) || "true".equalsIgnoreCase(String.valueOf(object));
+	}
+
+	private static String header_first(HttpExchange exchange, String name) {
+		List<String> list = exchange.getRequestHeaders().get(name);
+		if (list == null || list.isEmpty()) return null;
+		return list.get(0);
+	}
+
+	private static String decode_path(String raw_path) {
+		if (raw_path == null) return "";
+		String[] segment_list = raw_path.split("/", -1);
+		StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < segment_list.length; i++) {
+			if (i > 0) sb.append("/");
+			sb.append(S3Auth.url_decode(segment_list[i]));
+		}
+		return sb.toString();
+	}
+
+	private static void send_status_quiet(HttpExchange exchange, int status) {
+		try {
+			if (status == 429) exchange.getResponseHeaders().set("Retry-After", "1");
+			if (exchange.getRequestMethod().equals("HEAD")) {
+				exchange.sendResponseHeaders(status, -1);
+				return;
+			}
+			byte[] body = (status + "\n").getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().set("Content-Type", "text/plain");
+			exchange.sendResponseHeaders(status, body.length);
+			try (OutputStream out = exchange.getResponseBody()) {
+				out.write(body);
+			}
+		} catch (Exception ex) {
+			//送信失敗は握り潰す（接続が切れている等）
+		}
+	}
+}

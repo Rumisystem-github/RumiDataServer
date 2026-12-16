@@ -26,6 +26,18 @@ public class Config {
 		public static String Domain = "";
 	}
 
+	public static class Get {
+		public static String Host = "0.0.0.0";
+		public static int Port = 9001;
+		public static int MaxConnection = 128;
+		public static int MaxConnectionPerIp = 16;
+		public static int CacheMaxAge = 31536000;
+		public static int MaxClientPerFile = 5;
+		public static int BlockSize = 65536;
+		public static int MaxQueuePerFile = 64;
+		public static int QueueTimeoutSec = 30;
+	}
+
 	public static class Redis {
 		public static String Host;
 		public static int Port;
@@ -80,6 +92,17 @@ public class Config {
 		if (config.get("S3.HOST") != null) S3.Host = (String)config.get("S3.HOST");
 		if (config.get("S3.PORT") != null) S3.Port = (int)config.get("S3.PORT");
 		if (config.get("S3.DOMAIN") != null) S3.Domain = (String)config.get("S3.DOMAIN");
+
+		//公開配信は任意設定。無ければ既定値（0.0.0.0:9001）
+		if (config.get("GET.HOST") != null) Get.Host = (String)config.get("GET.HOST");
+		if (config.get("GET.PORT") != null) Get.Port = (int)config.get("GET.PORT");
+		if (config.get("GET.MAX_CONNECTION") != null) Get.MaxConnection = (int)config.get("GET.MAX_CONNECTION");
+		if (config.get("GET.MAX_CONNECTION_PER_IP") != null) Get.MaxConnectionPerIp = (int)config.get("GET.MAX_CONNECTION_PER_IP");
+		if (config.get("GET.CACHE_MAX_AGE") != null) Get.CacheMaxAge = (int)config.get("GET.CACHE_MAX_AGE");
+		if (config.get("GET.MAX_CLIENT_PER_FILE") != null) Get.MaxClientPerFile = (int)config.get("GET.MAX_CLIENT_PER_FILE");
+		if (config.get("GET.BLOCK_SIZE") != null) Get.BlockSize = (int)config.get("GET.BLOCK_SIZE");
+		if (config.get("GET.MAX_QUEUE_PER_FILE") != null) Get.MaxQueuePerFile = (int)config.get("GET.MAX_QUEUE_PER_FILE");
+		if (config.get("GET.QUEUE_TIMEOUT_SEC") != null) Get.QueueTimeoutSec = (int)config.get("GET.QUEUE_TIMEOUT_SEC");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");
