@@ -184,7 +184,7 @@ public class FilerWorker {
 				long file_id = link_select[0].get("FILE").as_long();
 
 				//リンクを物理削除
-				sql.update_execute("DELETE FROM `DATA_LINK` WHERE `FILE` = ? LIMIT 1;", new Object[] { file_id });
+				sql.update_execute("DELETE FROM `DATA_LINK` WHERE `ID` = ? LIMIT 1;", new Object[] { link_id });
 
 				//同じファイルIDを参照しているリンクが有るか？
 				Map<String, SQLValue>[] link_fileid_select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `FILE` = ?;", new Object[] { file_id });
