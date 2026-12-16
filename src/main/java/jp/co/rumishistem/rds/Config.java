@@ -36,6 +36,8 @@ public class Config {
 		public static int BlockSize = 65536;
 		public static int MaxQueuePerFile = 64;
 		public static int QueueTimeoutSec = 30;
+		//1ブロック送信にこれ以上かかるクライアントは番を譲る（遅い相手に全体を止めさせない）
+		public static int TurnTimeoutSec = 5;
 		//NGINX等のリバースプロキシ経由でForwardedヘッダーのクライアントIPを信用するか
 		public static boolean TrustForwarded = false;
 		//Forwardedを信用する接続元プロキシのIP（カンマ区切り）。既定はループバックのみ
@@ -107,6 +109,7 @@ public class Config {
 		if (config.get("GET.BLOCK_SIZE") != null) Get.BlockSize = (int)config.get("GET.BLOCK_SIZE");
 		if (config.get("GET.MAX_QUEUE_PER_FILE") != null) Get.MaxQueuePerFile = (int)config.get("GET.MAX_QUEUE_PER_FILE");
 		if (config.get("GET.QUEUE_TIMEOUT_SEC") != null) Get.QueueTimeoutSec = (int)config.get("GET.QUEUE_TIMEOUT_SEC");
+		if (config.get("GET.TURN_TIMEOUT_SEC") != null) Get.TurnTimeoutSec = (int)config.get("GET.TURN_TIMEOUT_SEC");
 		if (config.get("GET.TRUST_FORWARDED") != null) Get.TrustForwarded = (boolean)config.get("GET.TRUST_FORWARDED");
 		if (config.get("GET.TRUSTED_PROXY") != null) Get.TrustedProxy = (String)config.get("GET.TRUSTED_PROXY");
 

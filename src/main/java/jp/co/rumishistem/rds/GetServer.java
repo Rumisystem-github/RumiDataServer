@@ -56,11 +56,16 @@ public class GetServer {
 		final ArrayList<ClientSlot> active_list = new ArrayList<>();
 		final ArrayList<ClientSlot> waiting_list = new ArrayList<>();
 		ClientSlot current;
+		//現在の番の期限。これを過ぎたら待ち側が番を奪える（遅い・止まった相手対策）
+		long turn_deadline;
 	}
 
 	private static class ClientSlot {
 		final String file_key;
 		final FileScheduler scheduler;
+		//期限切れで番を奪われた＝書き込みで止まっている。書き終わるまで番を回さない
+		//（回すと周回ごとに期限待ちが発生して全体が遅くなるため）
+		boolean stalled;
 
 		ClientSlot(String file_key, FileScheduler scheduler) {
 			this.file_key = file_key;
@@ -75,7 +80,10 @@ public class GetServer {
 		synchronized (scheduler) {
 			if (scheduler.active_list.size() < Config.Get.MaxClientPerFile && scheduler.waiting_list.isEmpty()) {
 				scheduler.active_list.add(slot);
-				if (scheduler.current == null) scheduler.current = slot;
+				if (scheduler.current == null) {
+					scheduler.current = slot;
+					scheduler.turn_deadline = System.currentTimeMillis() + Config.Get.TurnTimeoutSec * 1000L;
+				}
 				return slot;
 			}
 			if (scheduler.waiting_list.size() >= Config.Get.MaxQueuePerFile) {
@@ -95,29 +103,54 @@ public class GetServer {
 		}
 	}
 
-	//自分の番が来るまで待つ
+	//自分の番が来るまで待つ。番の持ち主が期限内に1ブロック送り終えなければ番を奪う。
+	//奪われた側は書き込みが終わってもそのまま次ブロックで番を取り直すだけで、切断はしない。
+	//奪われた側は書き終わるまで番を回されないので、期限待ちは止まったブロックごとに1回だけ
 	private static void wait_turn(ClientSlot slot) throws InterruptedException {
 		FileScheduler scheduler = slot.scheduler;
 		synchronized (scheduler) {
 			while (scheduler.active_list.size() > 1 && scheduler.current != slot) {
 				//番の持ち主が居なくなっていたら番を回す
 				if (scheduler.active_list.contains(scheduler.current) == false) {
-					scheduler.current = scheduler.active_list.get(0);
+					scheduler.current = next_slot(scheduler, slot);
+					scheduler.turn_deadline = System.currentTimeMillis() + Config.Get.TurnTimeoutSec * 1000L;
 					scheduler.notifyAll();
 					continue;
 				}
-				scheduler.wait(1000);
+				long remain = scheduler.turn_deadline - System.currentTimeMillis();
+				if (remain <= 0) {
+					//期限切れ。遅い・止まった相手を待たずに番を奪う
+					scheduler.current.stalled = true;
+					scheduler.current = slot;
+					scheduler.turn_deadline = System.currentTimeMillis() + Config.Get.TurnTimeoutSec * 1000L;
+					scheduler.notifyAll();
+					break;
+				}
+				scheduler.wait(Math.min(remain, 1000));
 			}
 		}
+	}
+
+	//slotの次に番を回す相手。止まっている相手は飛ばす。全員止まっていたらslot自身
+	private static ClientSlot next_slot(FileScheduler scheduler, ClientSlot slot) {
+		int index = scheduler.active_list.indexOf(slot);
+		for (int i = 1; i <= scheduler.active_list.size(); i++) {
+			ClientSlot candidate = scheduler.active_list.get((index + i) % scheduler.active_list.size());
+			if (candidate.stalled == false) return candidate;
+		}
+		return slot;
 	}
 
 	//1ブロック送り終わったら次のクライアントへ番を渡す
 	private static void pass_turn(ClientSlot slot) {
 		FileScheduler scheduler = slot.scheduler;
 		synchronized (scheduler) {
-			int index = scheduler.active_list.indexOf(slot);
-			if (index >= 0 && scheduler.active_list.size() > 1) {
-				scheduler.current = scheduler.active_list.get((index + 1) % scheduler.active_list.size());
+			//書き込みで止まっていた分が終わったので、また番を回してよい
+			slot.stalled = false;
+			//番を奪われた後なら、今の持ち主の番を上書きしない
+			if (scheduler.current == slot && scheduler.active_list.size() > 1) {
+				scheduler.current = next_slot(scheduler, slot);
+				scheduler.turn_deadline = System.currentTimeMillis() + Config.Get.TurnTimeoutSec * 1000L;
 			}
 			scheduler.notifyAll();
 		}
@@ -137,6 +170,13 @@ public class GetServer {
 					scheduler.current = null;
 				} else {
 					scheduler.current = scheduler.active_list.get(0);
+					for (ClientSlot candidate : scheduler.active_list) {
+						if (candidate.stalled == false) {
+							scheduler.current = candidate;
+							break;
+						}
+					}
+					scheduler.turn_deadline = System.currentTimeMillis() + Config.Get.TurnTimeoutSec * 1000L;
 				}
 			}
 			scheduler.notifyAll();
