@@ -14,8 +14,6 @@ public class FilerWorker {
 	private static LinkedBlockingQueue<Long> process_queue = new LinkedBlockingQueue<>();
 	//private static LinkedBlockingQueue<Long> delete_queue = new LinkedBlockingQueue<>();
 
-	//NOTE: 計算系を別スレッドにする理由→大量アップロードで計算資源が食い尽くされるのを防ぐため
-
 	/**
 	 * ファイラーのワーカーを起動します
 	 * スレッドで起動してくれ。
@@ -141,9 +139,7 @@ public class FilerWorker {
 					}
 				} catch (Exception ex) {
 					ex.printStackTrace();
-					Main.logger.print(SeverityLevel.Error, "[ FILER ] ﾜｰｶｰはﾘﾝｸ<"+link_id+">の処理を試行しましたが、ﾌｪｰｽﾞ"+phase+"出失敗しました。");
-
-
+					Main.logger.print(SeverityLevel.Error, "[ FILER ] ﾜｰｶｰはﾘﾝｸ<"+link_id+">の処理を試行しましたが、ﾌｪｰｽﾞ"+phase+"で失敗しました。");
 
 					continue;
 				}
