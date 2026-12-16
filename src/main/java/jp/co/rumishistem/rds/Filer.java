@@ -1,5 +1,6 @@
 package jp.co.rumishistem.rds;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.sql.SQLException;
 import java.util.*;
@@ -7,10 +8,10 @@ import jp.co.rumishistem.rds.Type.FilerUploadSession;
 import su.rumishistem.rumi_java_sql.*;
 
 public class Filer {
+	//TODO: これマルチスレッドで使えないのでどうにかする
 	private static Map<UUID, FilerUploadSession> upload_session = new HashMap<>();
-	
 
-	static {
+	public static void start() {
 		//ワーカースレッド
 		new Thread(new Runnable() {
 			@Override
@@ -59,7 +60,7 @@ public class Filer {
 
 		SQLC sql = SQL.new_connection();
 
-		sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, ?, ?);", new Object[] {
+		sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?);", new Object[] {
 			session.link_id,
 			session.bucket,
 			session.name
@@ -70,5 +71,30 @@ public class Filer {
 
 		upload_session.remove(id);
 		FilerWorker.add_process_queue(session.link_id);
+	}
+
+	/**
+	 * 削除
+	 * 
+	 * @param bucket バケット名
+	 * @param name リンク名
+	 */
+	public static void delete(String bucket, String name) throws SQLException, FileNotFoundException, InterruptedException {
+		SQLC sql = SQL.new_connection();
+
+		try {
+			//探す
+			Map<String, SQLValue>[] select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;", new Object[] { bucket, name });
+			if (select.length == 0) throw new FileNotFoundException();
+
+			long link_id = select[0].get("ID").as_long();
+			sql.update_execute("UPDATE `DATA_LINK` SET `IS_DELETED` = 1 WHERE `ID` = ?;", new Object[] { link_id });
+
+			sql.commit();
+
+			FilerWorker.add_delete_queue(link_id);
+		} finally {
+			sql.close();
+		}
 	}
 }
