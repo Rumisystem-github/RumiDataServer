@@ -36,6 +36,10 @@ public class Config {
 		public static int BlockSize = 65536;
 		public static int MaxQueuePerFile = 64;
 		public static int QueueTimeoutSec = 30;
+		//NGINX等のリバースプロキシ経由でForwardedヘッダーのクライアントIPを信用するか
+		public static boolean TrustForwarded = false;
+		//Forwardedを信用する接続元プロキシのIP（カンマ区切り）。既定はループバックのみ
+		public static String TrustedProxy = "127.0.0.1,::1";
 	}
 
 	public static class Redis {
@@ -103,6 +107,8 @@ public class Config {
 		if (config.get("GET.BLOCK_SIZE") != null) Get.BlockSize = (int)config.get("GET.BLOCK_SIZE");
 		if (config.get("GET.MAX_QUEUE_PER_FILE") != null) Get.MaxQueuePerFile = (int)config.get("GET.MAX_QUEUE_PER_FILE");
 		if (config.get("GET.QUEUE_TIMEOUT_SEC") != null) Get.QueueTimeoutSec = (int)config.get("GET.QUEUE_TIMEOUT_SEC");
+		if (config.get("GET.TRUST_FORWARDED") != null) Get.TrustForwarded = (boolean)config.get("GET.TRUST_FORWARDED");
+		if (config.get("GET.TRUSTED_PROXY") != null) Get.TrustedProxy = (String)config.get("GET.TRUSTED_PROXY");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");

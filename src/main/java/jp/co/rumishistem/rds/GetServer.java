@@ -170,7 +170,7 @@ public class GetServer {
 	}
 
 	private static void handle_request(HttpExchange exchange) {
-		String ip = exchange.getRemoteAddress().getAddress().getHostAddress();
+		String ip = client_ip(exchange);
 		AtomicInteger ip_connection = ip_connection_map.computeIfAbsent(ip, key -> new AtomicInteger(0));
 
 		//同時接続数制限。溢れたら即座に429で返す（キューに溜めない）
@@ -391,6 +391,102 @@ public class GetServer {
 		if (object instanceof Boolean) return ((Boolean)object).booleanValue();
 		if (object instanceof Number) return ((Number)object).longValue() != 0;
 		return "1".equals(String.valueOf(object)) || "true".equalsIgnoreCase(String.valueOf(object));
+	}
+
+	//IP制限に使うクライアントIP。NGINX等の後ろでは接続元がプロキシになるため、
+	//TRUST_FORWARDED有効時かつ接続元がTRUSTED_PROXYに一致する場合のみ
+	//Forwarded（RFC 7239）のfor=を信用する。直接アクセスでの偽装は信用しない。
+	//Forwardedが無い・読めない場合はX-Forwarded-Forの先頭を見る
+	private static String client_ip(HttpExchange exchange) {
+		String remote_ip = exchange.getRemoteAddress().getAddress().getHostAddress();
+		if (Config.Get.TrustForwarded == false) return remote_ip;
+		if (is_trusted_proxy(remote_ip) == false) return remote_ip;
+
+		List<String> forwarded_list = exchange.getRequestHeaders().get("forwarded");
+		if (forwarded_list != null) {
+			for (String forwarded : forwarded_list) {
+				String ip = parse_forwarded(forwarded);
+				if (ip != null) return ip;
+			}
+		}
+		String x_forwarded_for = header_first(exchange, "x-forwarded-for");
+		if (x_forwarded_for != null) {
+			String ip = normalize_ip(x_forwarded_for.split(",")[0].trim());
+			if (ip != null) return ip;
+		}
+		return remote_ip;
+	}
+
+	private static boolean is_trusted_proxy(String remote_ip) {
+		String normalized = normalize_ip(remote_ip);
+		if (normalized == null) return false;
+		for (String trusted : Config.Get.TrustedProxy.split(",")) {
+			String trusted_normalized = normalize_ip(trusted.trim());
+			if (trusted_normalized != null && trusted_normalized.equals(normalized)) return true;
+		}
+		return false;
+	}
+
+	//Forwardedヘッダーの最初の要素のfor=を取り出す。読めなければnull
+	private static String parse_forwarded(String forwarded) {
+		if (forwarded == null) return null;
+		for (String element : split_outside_quote(forwarded, ',')) {
+			for (String param : split_outside_quote(element, ';')) {
+				String trimmed = param.trim();
+				int equal = trimmed.indexOf('=');
+				if (equal < 0) continue;
+				if (trimmed.substring(0, equal).trim().equalsIgnoreCase("for") == false) continue;
+				String value = trimmed.substring(equal + 1).trim();
+				if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+					value = value.substring(1, value.length() - 1).replace("\\\"", "\"").replace("\\\\", "\\");
+				}
+				return normalize_ip(value);
+			}
+			//最初の要素にfor=が無ければそれ以上見ない
+			return null;
+		}
+		return null;
+	}
+
+	private static ArrayList<String> split_outside_quote(String text, char delimiter) {
+		ArrayList<String> result_list = new ArrayList<>();
+		StringBuilder sb = new StringBuilder();
+		boolean in_quote = false;
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			if (c == '"' && (i == 0 || text.charAt(i - 1) != '\\')) in_quote = in_quote == false;
+			if (c == delimiter && in_quote == false) {
+				result_list.add(sb.toString());
+				sb.setLength(0);
+			} else {
+				sb.append(c);
+			}
+		}
+		result_list.add(sb.toString());
+		return result_list;
+	}
+
+	//IPリテラルだけを正規化して返す。ポート・角括弧は外す。
+	//unknownや難読化識別子（_で始まる）、ホスト名はnull（DNS解決はしない）
+	private static String normalize_ip(String value) {
+		if (value == null) return null;
+		String ip = value.trim();
+		if (ip.startsWith("[")) {
+			int close = ip.indexOf(']');
+			if (close < 0) return null;
+			ip = ip.substring(1, close);
+		} else if (ip.indexOf(':') >= 0 && ip.indexOf(':') == ip.lastIndexOf(':')) {
+			//IPv4:ポート形式
+			ip = ip.substring(0, ip.indexOf(':'));
+		}
+		boolean ipv4 = ip.matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+");
+		boolean ipv6 = ip.indexOf(':') >= 0 && ip.matches("[0-9a-fA-F:.]+");
+		if (ipv4 == false && ipv6 == false) return null;
+		try {
+			return java.net.InetAddress.getByName(ip).getHostAddress();
+		} catch (Exception ex) {
+			return null;
+		}
 	}
 
 	private static String header_first(HttpExchange exchange, String name) {
