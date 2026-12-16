@@ -20,6 +20,12 @@ public class Config {
 		public static String Password;
 	}
 
+	public static class S3 {
+		public static String Host = "0.0.0.0";
+		public static int Port = 9000;
+		public static String Domain = "";
+	}
+
 	public static class Redis {
 		public static String Host;
 		public static int Port;
@@ -69,6 +75,11 @@ public class Config {
 		SQL.DB = (String)config.get("SQL.DB");
 		SQL.User = (String)config.get("SQL.USER");
 		SQL.Password = (String)config.get("SQL.PASS");
+
+		//S3は任意設定。無ければ既定値（0.0.0.0:9000、path-styleのみ）
+		if (config.get("S3.HOST") != null) S3.Host = (String)config.get("S3.HOST");
+		if (config.get("S3.PORT") != null) S3.Port = (int)config.get("S3.PORT");
+		if (config.get("S3.DOMAIN") != null) S3.Domain = (String)config.get("S3.DOMAIN");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");

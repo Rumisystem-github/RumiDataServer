@@ -6,6 +6,8 @@ import su.rumishistem.rumi_java_sql.*;
 import su.rumishistem.rumi_java_sql.Migration.*;
 import su.rumishistem.rumi_java_sql.Migration.Type.*;
 import su.rumishistem.rumi_java_sql.Migration.Type.MigrationCreateTableType.*;
+import jp.co.rumishistem.rds.S3.S3Server;
+import jp.co.rumishistem.rds.S3.S3User;
 
 public class Main {
 	public static RumiJavaLogger logger;
@@ -26,7 +28,26 @@ public class Main {
 
 		sql_migration();
 
+		//S3ユーザー管理コマンド
+		if (args.length > 0 && args[0].equals("s3user")) {
+			try {
+				S3User.command(args);
+			} catch (Exception ex) {
+				ex.printStackTrace();
+				System.exit(1);
+			}
+			System.exit(0);
+		}
+
 		Filer.start();
+
+		//S3互換サーバー
+		new Thread(new Runnable() {
+			@Override
+			public void run() {
+				S3Server.start();
+			}
+		}).start();
 	}
 
 	private static void sql_migration() {
@@ -85,6 +106,41 @@ public class Main {
 		SQLMigrationer.add(
 			//削除済み
 			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `IS_DELETED` BOOLEAN NOT NULL DEFAULT FALSE COMMENT '削除済み' AFTER `IS_PROCESSED`;")
+		);
+
+		//V5
+		SQLMigrationer.add(
+			//S3ユーザー。シークレットはSigV4の鍵導出に必要なため平文保持
+			new MigrationCreateTable(
+				"DATA_S3_USER",
+				new Column[]{
+					new Column("ID", "ユーザーID", new ColumnType(ColumnType.Name.BigInt), ColumnConstraints.PrimaryKey),
+					new Column("NAME", "名前", new ColumnType(ColumnType.Name.Varchar, 64), ColumnConstraints.None),
+					new Column("ACCESS_KEY", "アクセスキーID", new ColumnType(ColumnType.Name.Varchar, 64), ColumnConstraints.None),
+					new Column("SECRET_KEY", "シークレットアクセスキー", new ColumnType(ColumnType.Name.Varchar, 128), ColumnConstraints.None),
+					new Column("IS_ENABLED", "有効か", new ColumnType(ColumnType.Name.Boolean), ColumnConstraints.None)
+				},
+				new UniqueColumn[] {
+					new UniqueColumn("uq_data_s3_user_access_key", new String[] { "ACCESS_KEY" })
+				}
+			)
+		);
+
+		//V6
+		SQLMigrationer.add(
+			//S3バケット登録。オブジェクトが無くてもバケットとして存在できるようにする
+			new MigrationCreateTable(
+				"DATA_BUCKET",
+				new Column[]{
+					new Column("NAME", "バケット名", new ColumnType(ColumnType.Name.Varchar, 10), ColumnConstraints.PrimaryKey)
+				}
+			)
+		);
+
+		//V7
+		SQLMigrationer.add(
+			//S3のオブジェクトメタデータ（MisskeyがCache-Control等を付ける）
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `CONTENT_TYPE` VARCHAR(127) NULL COMMENT 'Content-Type', ADD COLUMN `CACHE_CONTROL` VARCHAR(255) NULL COMMENT 'Cache-Control', ADD COLUMN `CONTENT_DISPOSITION` VARCHAR(255) NULL COMMENT 'Content-Disposition', ADD COLUMN `CONTENT_ENCODING` VARCHAR(64) NULL COMMENT 'Content-Encoding';")
 		);
 
 		try {
