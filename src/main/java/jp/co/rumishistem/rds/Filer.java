@@ -4,12 +4,13 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
 import jp.co.rumishistem.rds.Type.FilerUploadSession;
 import su.rumishistem.rumi_java_sql.*;
 
 public class Filer {
-	//TODO: これマルチスレッドで使えないのでどうにかする
-	private static Map<UUID, FilerUploadSession> upload_session = new HashMap<>();
+	private static Map<UUID, FilerUploadSession> upload_session = new ConcurrentHashMap<>();
 
 	public static void start() {
 		//ワーカースレッド
