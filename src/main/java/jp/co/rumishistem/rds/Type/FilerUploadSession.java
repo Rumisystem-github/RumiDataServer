@@ -9,15 +9,17 @@ public class FilerUploadSession {
 	public final long link_id;
 	public final String bucket;
 	public final String name;
+	public final boolean is_public;
 
 	private FileOutputStream fos;
 
 	/**
 	 * アップロードセッション
 	 */
-	public FilerUploadSession(String bucket, String name) throws IOException {
+	public FilerUploadSession(String bucket, String name, boolean is_public) throws IOException {
 		this.bucket = bucket;
 		this.name = name;
+		this.is_public = is_public;
 
 		this.link_id = SnowFlake.gen();
 

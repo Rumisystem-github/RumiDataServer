@@ -29,9 +29,20 @@ public class Filer {
 	 * @param name リンク名
 	 */
 	public static UUID upload_prepare(String bucket, String name) throws IOException {
+		return upload_prepare(bucket, name, false);
+	}
+
+	/**
+	 * アップロードを初期化します。
+	 * 
+	 * @param bucket バケット名
+	 * @param name リンク名
+	 * @param is_public 公開するか
+	 */
+	public static UUID upload_prepare(String bucket, String name, boolean is_public) throws IOException {
 		UUID id = UUID.randomUUID();
 
-		upload_session.put(id, new FilerUploadSession(bucket, name));
+		upload_session.put(id, new FilerUploadSession(bucket, name, is_public));
 
 		return id;
 	}
@@ -61,8 +72,9 @@ public class Filer {
 
 		SQLC sql = SQL.new_connection();
 
-		sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?);", new Object[] {
+		sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?, ?);", new Object[] {
 			session.link_id,
+			session.is_public,
 			session.bucket,
 			session.name
 		});

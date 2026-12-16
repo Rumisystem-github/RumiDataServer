@@ -143,6 +143,12 @@ public class Main {
 			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `CONTENT_TYPE` VARCHAR(127) NULL COMMENT 'Content-Type', ADD COLUMN `CACHE_CONTROL` VARCHAR(255) NULL COMMENT 'Cache-Control', ADD COLUMN `CONTENT_DISPOSITION` VARCHAR(255) NULL COMMENT 'Content-Disposition', ADD COLUMN `CONTENT_ENCODING` VARCHAR(64) NULL COMMENT 'Content-Encoding';")
 		);
 
+		//V8
+		SQLMigrationer.add(
+			//リンクの公開フラグ。公開配信は別経路（RumiDataServerGet）がこのフラグを見て行う
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `IS_PUBLIC` BOOLEAN NOT NULL DEFAULT FALSE COMMENT '公開' AFTER `IS_DELETED`;")
+		);
+
 		try {
 			SQLMigrationer.migration("DATA");
 		} catch (Exception ex) {

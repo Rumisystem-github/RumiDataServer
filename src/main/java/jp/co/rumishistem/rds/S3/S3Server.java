@@ -52,6 +52,7 @@ public class S3Server {
 	private static class MultipartSession {
 		String bucket;
 		String key;
+		boolean is_public;
 		String content_type;
 		String cache_control;
 		String content_disposition;
@@ -504,6 +505,7 @@ public class S3Server {
 			in = S3Auth.aws_chunked_stream(in);
 		}
 		String etag = store_object(bucket, key, in,
+			is_public_acl(header_first(exchange, "x-amz-acl")),
 			header_first(exchange, "content-type"),
 			header_first(exchange, "cache-control"),
 			header_first(exchange, "content-disposition"),
@@ -513,6 +515,14 @@ public class S3Server {
 		send_empty(exchange, 200, request_id);
 	}
 
+	//x-amz-aclのpublic-read系をリンクの公開フラグとして解釈する（Misskeyはpublic-readを付けてPutする）
+	//公開配信自体は別経路（RumiDataServerGet）がIS_PUBLICを見て行う
+	private static boolean is_public_acl(String acl) {
+		if (acl == null) return false;
+		String value = acl.trim().toLowerCase();
+		return value.equals("public-read") || value.equals("public-read-write");
+	}
+
 	private static String clean_content_encoding(String content_encoding) {
 		if (content_encoding == null) return null;
 		String cleaned = content_encoding.replace("aws-chunked", "").replaceAll("^[, ]+|[, ]+$", "").trim();
@@ -520,7 +530,7 @@ public class S3Server {
 		return cleaned;
 	}
 
-	private static String store_object(String bucket, String key, InputStream in, String content_type, String cache_control, String content_disposition, String content_encoding, String payload_hash) throws Exception {
+	private static String store_object(String bucket, String key, InputStream in, boolean is_public, String content_type, String cache_control, String content_disposition, String content_encoding, String payload_hash) throws Exception {
 		if (key.length() > 256) {
 			throw new S3Exception("KeyTooLongError", 400, "キーは256文字までです（DATA_LINK.NAMEの制約）");
 		}
@@ -601,13 +611,13 @@ public class S3Server {
 				if (link_id == null) {
 					link_id = SnowFlake.gen();
 					sql.update_execute(
-						"INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `BUCKET`, `NAME`, `CONTENT_TYPE`, `CACHE_CONTROL`, `CONTENT_DISPOSITION`, `CONTENT_ENCODING`) VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?, ?);",
-						new Object[] { link_id, file_id, bucket, key, content_type, cache_control, content_disposition, content_encoding }
+						"INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`, `CONTENT_TYPE`, `CACHE_CONTROL`, `CONTENT_DISPOSITION`, `CONTENT_ENCODING`) VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?);",
+						new Object[] { link_id, file_id, is_public, bucket, key, content_type, cache_control, content_disposition, content_encoding }
 					);
 				} else {
 					sql.update_execute(
-						"UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1, `IS_DELETED` = 0, `CONTENT_TYPE` = ?, `CACHE_CONTROL` = ?, `CONTENT_DISPOSITION` = ?, `CONTENT_ENCODING` = ? WHERE `ID` = ?;",
-						new Object[] { file_id, content_type, cache_control, content_disposition, content_encoding, link_id }
+						"UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1, `IS_DELETED` = 0, `IS_PUBLIC` = ?, `CONTENT_TYPE` = ?, `CACHE_CONTROL` = ?, `CONTENT_DISPOSITION` = ?, `CONTENT_ENCODING` = ? WHERE `ID` = ?;",
+						new Object[] { file_id, is_public, content_type, cache_control, content_disposition, content_encoding, link_id }
 					);
 					//未処理だった旧tmpが残っていれば消す
 					Files.deleteIfExists(Config.Dir.Tmp.resolve(String.valueOf(link_id)));
@@ -649,6 +659,7 @@ public class S3Server {
 		MultipartSession session = new MultipartSession();
 		session.bucket = bucket;
 		session.key = key;
+		session.is_public = is_public_acl(header_first(exchange, "x-amz-acl"));
 		session.content_type = header_first(exchange, "content-type");
 		session.cache_control = header_first(exchange, "cache-control");
 		session.content_disposition = header_first(exchange, "content-disposition");
@@ -731,7 +742,7 @@ public class S3Server {
 		}
 		String etag;
 		try (InputStream in = Files.newInputStream(joined_path)) {
-			etag = store_object(session.bucket, session.key, in, session.content_type, session.cache_control,
+			etag = store_object(session.bucket, session.key, in, session.is_public, session.content_type, session.cache_control,
 				session.content_disposition, session.content_encoding, null);
 		} finally {
 			Files.deleteIfExists(joined_path);
