@@ -2,7 +2,9 @@ package jp.co.rumishistem.rds.Type;
 
 public enum CompressType {
 	None(0),
-	Zstd(1)
+	Zstd(1),
+	//JPEGを非可逆JPEG XLへ再エンコードした実体。配信時はJPEGへ再エンコードして返す
+	JpegXl(2)
 	;
 
 	public final int v;

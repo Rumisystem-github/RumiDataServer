@@ -319,7 +319,18 @@ public class GetServer {
 	}
 
 	private static void send_file(HttpExchange exchange, LinkInfo info, boolean head_only) throws Exception {
-		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く
+		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く。
+		//JPEG XL実体は非可逆で、配信時にJPEGへ再エンコードした一時ファイルから送る。
+		//その場合は実サイズを測り直す（djxlの版でサイズが変わっても壊れないように）
+		Path[] temp_holder = new Path[1];
+		try {
+			send_file_inner(exchange, info, head_only, temp_holder);
+		} finally {
+			if (temp_holder[0] != null) Files.deleteIfExists(temp_holder[0]);
+		}
+	}
+
+	private static void send_file_inner(HttpExchange exchange, LinkInfo info, boolean head_only, Path[] temp_holder) throws Exception {
 		long total = info.size;
 		if (total < 0) total = Files.size(info.path);
 		String etag = "\"" + info.etag + "\"";
@@ -344,6 +355,22 @@ public class GetServer {
 		if (if_none_match != null && (if_none_match.equals(etag) || if_none_match.equals("*"))) {
 			exchange.sendResponseHeaders(304, -1);
 			return;
+		}
+
+		if (head_only) {
+			exchange.getResponseHeaders().set("Content-Length", String.valueOf(total));
+			exchange.sendResponseHeaders(200, -1);
+			return;
+		}
+
+		//JPEG XL実体はJPEGへ再エンコードした一時ファイルから送る（304・HEADでは展開しない）
+		Path served_path = info.path;
+		CompressType served_type = info.compress;
+		if (info.compress == CompressType.JpegXl) {
+			temp_holder[0] = Compress.decode_jpeg_xl_temp(info.path);
+			served_path = temp_holder[0];
+			served_type = CompressType.None;
+			total = Files.size(served_path);
 		}
 
 		//Range
@@ -385,11 +412,6 @@ public class GetServer {
 			exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + total);
 		}
 
-		if (head_only) {
-			exchange.getResponseHeaders().set("Content-Length", String.valueOf(total));
-			exchange.sendResponseHeaders(200, -1);
-			return;
-		}
 		//同一ファイルは最大MaxClientPerFileクライアントずつ、1ブロックずつローテーションで送る
 		ClientSlot slot = acquire_slot(info.path.toString());
 		if (slot == null) {
@@ -402,7 +424,7 @@ public class GetServer {
 			int status = 200;
 			if (range) status = 206;
 			exchange.sendResponseHeaders(status, length);
-			try (InputStream in = Compress.open_input(info.path, info.compress); OutputStream out = exchange.getResponseBody()) {
+			try (InputStream in = Compress.open_input(served_path, served_type); OutputStream out = exchange.getResponseBody()) {
 				in.skipNBytes(start);
 				byte[] buffer = new byte[Config.Get.BlockSize];
 				long remain = length;

@@ -880,12 +880,30 @@ public class S3Server {
 	}
 
 	private static void get_object(HttpExchange exchange, String bucket, String key, boolean head_only, String request_id) throws Exception {
+		Path[] temp_holder = new Path[1];
+		try {
+			get_object_inner(exchange, bucket, key, head_only, request_id, temp_holder);
+		} finally {
+			if (temp_holder[0] != null) Files.deleteIfExists(temp_holder[0]);
+		}
+	}
+
+	private static void get_object_inner(HttpExchange exchange, String bucket, String key, boolean head_only, String request_id, Path[] temp_holder) throws Exception {
 		LinkInfo info = find_object(bucket, key);
 		if (Files.exists(info.path) == false) {
 			throw new S3Exception("NoSuchKey", 404, "実体ファイルがありません");
 		}
-		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く
+		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く。
+		//JPEG XL実体は非可逆で、配信時にJPEGへ再エンコードした一時ファイルから送る
+		Path served_path = info.path;
+		CompressType served_type = info.compress;
 		long total = info.size;
+		if (info.compress == CompressType.JpegXl && head_only == false) {
+			temp_holder[0] = Compress.decode_jpeg_xl_temp(info.path);
+			served_path = temp_holder[0];
+			served_type = CompressType.None;
+			total = Files.size(served_path);
+		}
 		long start = 0;
 		long end = total - 1;
 		boolean range = false;
@@ -941,7 +959,7 @@ public class S3Server {
 		int status = 200;
 		if (range) status = 206;
 		exchange.sendResponseHeaders(status, length);
-		try (InputStream in = Compress.open_input(info.path, info.compress); OutputStream out = exchange.getResponseBody()) {
+		try (InputStream in = Compress.open_input(served_path, served_type); OutputStream out = exchange.getResponseBody()) {
 			in.skipNBytes(start);
 			byte[] buffer = new byte[65536];
 			long remain = length;

@@ -74,7 +74,7 @@ public class FilerWorker {
 			//圧縮途中で落ちた残骸を片付ける
 			cleanup_compress_orphan(sql);
 
-			//圧縮未処理のテキストファイルを圧縮キューへ集める（遡及圧縮）。
+			//圧縮未処理のテキスト・JPEGファイルを圧縮キューへ集める（遡及圧縮）。
 			//IS_COMPRESSEDは小さくならず破棄した場合も立つので、再試行はしない
 			Map<String, SQLValue>[] compress_select = sql.select_execute(
 				"SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `IS_COMPRESSED` = 0 AND `COMPRESS` = ?;",
@@ -83,7 +83,7 @@ public class FilerWorker {
 			for (Map<String, SQLValue> row : compress_select) {
 				String mimetype = null;
 				if (row.get("MIMETYPE").is_null() == false) mimetype = row.get("MIMETYPE").as_string();
-				if (Compress.is_text_mimetype(mimetype)) {
+				if (Compress.target_type(mimetype) != null) {
 					compress_queue.put(long_value(row.get("ID")));
 				}
 			}
@@ -199,10 +199,12 @@ public class FilerWorker {
 	}
 
 	/**
-	 * テキストファイルのzstd圧縮。
-	 * _CPへ圧縮して書き、解凍ハッシュで検証し、COMPRESS列の更新をcommitしてから素を消す。
+	 * テキストファイルのzstd圧縮と、JPEGのJPEG XL（非可逆）再エンコード。
+	 * _CPへ圧縮して書き、検証し、COMPRESS列の更新をcommitしてから素を消す。
 	 * 圧縮後が元以上なら_CPを破棄して素保存のまま（COMPRESS=None）。
 	 * COMPRESS列は実体の形式、IS_COMPRESSEDは圧縮処理済み（破棄した場合も含む）を示す。
+	 * JPEG XLは非可逆で元JPEGへ戻らないため、検証はJPEGへ再エンコードできることと
+	 * そのサイズの計測まで。SIZE列は配信JPEGのサイズに更新し、HASHは元のまま残す。
 	 * ※冪等性大事: どこで落ちても再実行で壊れない
 	 */
 	private static void compress_work(long file_id) {
@@ -223,12 +225,13 @@ public class FilerWorker {
 				}
 				String mimetype = null;
 				if (select[0].get("MIMETYPE").is_null() == false) mimetype = select[0].get("MIMETYPE").as_string();
-				if (Compress.is_text_mimetype(mimetype) == false) return;
+				CompressType target_type = Compress.target_type(mimetype);
+				if (target_type == null) return;
 				long size = long_value(select[0].get("SIZE"));
 				byte[] hash = select[0].get("HASH").as_byte();
 
 				Path plain_path = Compress.entity_path(file_id, CompressType.None);
-				Path cp_path = Compress.entity_path(file_id, CompressType.Zstd);
+				Path cp_path = Compress.entity_path(file_id, target_type);
 				if (Files.exists(plain_path) == false) {
 					Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の実体が無いので圧縮をスキップします");
 					return;
@@ -236,7 +239,30 @@ public class FilerWorker {
 
 				//前回の残りがあれば消してから書く
 				Files.deleteIfExists(cp_path);
-				long compressed_size = Compress.compress_file(plain_path, cp_path);
+				long compressed_size;
+				try {
+					if (target_type == CompressType.JpegXl) {
+						compressed_size = Compress.encode_jpeg_xl(plain_path, cp_path);
+					} else {
+						compressed_size = Compress.compress_file(plain_path, cp_path);
+					}
+				} catch (Compress.ToolMissingException ex) {
+					//cjxlが無い環境では素保存のまま。処理済みフラグは立てず、
+					//コマンドを入れて再起動すれば遡及圧縮で拾われる
+					Files.deleteIfExists(cp_path);
+					Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮をスキップします: " + ex.getMessage());
+					return;
+				} catch (Exception ex) {
+					//CMYK・12bit・壊れたJPEG等、変換できないものは素保存で処理済みにする
+					Files.deleteIfExists(cp_path);
+					if (target_type == CompressType.JpegXl) {
+						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+						sql.commit();
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">はJPEG XLへ変換できないので素保存します: " + ex.getMessage());
+						return;
+					}
+					throw ex;
+				}
 
 				//圧縮前のほうが小さければ圧縮は破棄する。
 				//処理済みとして記録し、起動のたびに再試行しない
@@ -247,31 +273,62 @@ public class FilerWorker {
 					return;
 				}
 
-				//解凍してハッシュが元と一致するか検証する
-				Blake3Digest digest = new Blake3Digest(256);
-				try (java.io.InputStream in = Compress.open_input(cp_path, CompressType.Zstd)) {
-					byte[] buffer = new byte[65536];
-					int rl;
-					while ((rl = in.read(buffer)) != -1) {
-						digest.update(buffer, 0, rl);
+				long served_size = size;
+				if (target_type == CompressType.JpegXl) {
+					//非可逆なのでハッシュは一致しない。JPEGへ再エンコードできることと、
+					//配信JPEGのサイズ（SIZE列へ入れる）を検証する
+					Path verify_path = null;
+					try {
+						verify_path = Compress.decode_jpeg_xl_temp(cp_path);
+						served_size = Files.size(verify_path);
+						byte[] magic = new byte[2];
+						try (FileInputStream fis = new FileInputStream(verify_path.toFile())) {
+							if (fis.read(magic) != 2 || magic[0] != (byte)0xFF || magic[1] != (byte)0xD8) {
+								throw new Exception("再エンコード結果がJPEGではありません");
+							}
+						}
+					} catch (Compress.ToolMissingException ex) {
+						//djxlが無いと配信できないので圧縮自体を諦める。フラグは立てない
+						Files.deleteIfExists(cp_path);
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮をスキップします: " + ex.getMessage());
+						return;
+					} catch (Exception ex) {
+						Files.deleteIfExists(cp_path);
+						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+						sql.commit();
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">のJPEG XL検証に失敗したので素保存します: " + ex.getMessage());
+						return;
+					} finally {
+						if (verify_path != null) Files.deleteIfExists(verify_path);
 					}
-				}
-				byte[] verify_hash = new byte[32];
-				digest.doFinal(verify_hash, 0);
-				if (java.util.Arrays.equals(hash, verify_hash) == false) {
-					Files.deleteIfExists(cp_path);
-					Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮検証に失敗したので破棄しました");
-					return;
+				} else {
+					//解凍してハッシュが元と一致するか検証する
+					Blake3Digest digest = new Blake3Digest(256);
+					try (java.io.InputStream in = Compress.open_input(cp_path, CompressType.Zstd)) {
+						byte[] buffer = new byte[65536];
+						int rl;
+						while ((rl = in.read(buffer)) != -1) {
+							digest.update(buffer, 0, rl);
+						}
+					}
+					byte[] verify_hash = new byte[32];
+					digest.doFinal(verify_hash, 0);
+					if (java.util.Arrays.equals(hash, verify_hash) == false) {
+						Files.deleteIfExists(cp_path);
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮検証に失敗したので破棄しました");
+						return;
+					}
 				}
 
 				//COMPRESS列を切り替えてcommitしてから素を消す。
 				//commit前に落ちれば_CPが残骸として起動時に消え、素が正のまま。
-				//commit後に落ちれば素が残骸として起動時に消え、_CPが正になる
-				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ?, `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { CompressType.Zstd.v, file_id });
+				//commit後に落ちれば素が残骸として起動時に消え、_CPが正になる。
+				//JPEG XLはSIZE列を配信JPEGのサイズへ更新する（HASHは元のまま）
+				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ?, `IS_COMPRESSED` = 1, `SIZE` = ? WHERE `ID` = ?;", new Object[] { target_type.v, served_size, file_id });
 				sql.commit();
 				Files.deleteIfExists(plain_path);
 
-				Main.logger.print(SeverityLevel.Ok, "[ FILER ] ファイル<" + file_id + ">をzstd圧縮しました（" + size + "→" + compressed_size + "バイト）");
+				Main.logger.print(SeverityLevel.Ok, "[ FILER ] ファイル<" + file_id + ">を" + target_type + "圧縮しました（" + size + "→" + compressed_size + "バイト）");
 			} catch (Exception ex) {
 				sql.rollback();
 				throw ex;
@@ -383,7 +440,7 @@ public class FilerWorker {
 
 				sql.commit();
 
-				//テキストなら圧縮キューへ（対象判定はcompress_work側）
+				//圧縮キューへ（テキスト・JPEGかどうかの対象判定はcompress_work側）
 				compress_queue.put(file_id);
 			} catch (Exception ex) {
 				sql.rollback();

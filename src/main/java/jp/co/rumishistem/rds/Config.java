@@ -44,6 +44,16 @@ public class Config {
 		public static String TrustedProxy = "127.0.0.1,::1";
 	}
 
+	public static class Compress {
+		//JPEG→JPEG XL変換に使う外部コマンド（libjxl-tools）。PATHに無い場合は絶対パスを書く
+		public static String Cjxl = "cjxl";
+		public static String Djxl = "djxl";
+		//cjxlのdistance（JND単位、0が無劣化、大きいほど小さい）。Config.iniでは文字列で書く
+		public static String JpegXlDistance = "2.0";
+		//配信時にJPEGへ再エンコードする際の品質
+		public static int JpegQuality = 85;
+	}
+
 	public static class Redis {
 		public static String Host;
 		public static int Port;
@@ -112,6 +122,12 @@ public class Config {
 		if (config.get("GET.TURN_TIMEOUT_SEC") != null) Get.TurnTimeoutSec = (int)config.get("GET.TURN_TIMEOUT_SEC");
 		if (config.get("GET.TRUST_FORWARDED") != null) Get.TrustForwarded = (boolean)config.get("GET.TRUST_FORWARDED");
 		if (config.get("GET.TRUSTED_PROXY") != null) Get.TrustedProxy = (String)config.get("GET.TRUSTED_PROXY");
+
+		//圧縮は任意設定。無ければ既定値（cjxl/djxlをPATHから探す）
+		if (config.get("COMPRESS.CJXL") != null) Compress.Cjxl = (String)config.get("COMPRESS.CJXL");
+		if (config.get("COMPRESS.DJXL") != null) Compress.Djxl = (String)config.get("COMPRESS.DJXL");
+		if (config.get("COMPRESS.JPEG_XL_DISTANCE") != null) Compress.JpegXlDistance = (String)config.get("COMPRESS.JPEG_XL_DISTANCE");
+		if (config.get("COMPRESS.JPEG_QUALITY") != null) Compress.JpegQuality = (int)config.get("COMPRESS.JPEG_QUALITY");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");
