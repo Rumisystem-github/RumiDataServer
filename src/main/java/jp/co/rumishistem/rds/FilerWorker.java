@@ -60,11 +60,48 @@ public class FilerWorker {
 				delete_queue.put(row.get("ID").as_long());
 			}
 
+			//MimeType未判定（空文字）の既存ファイルを遡及判定する
+			backfill_mimetype(sql);
+
 			sql.close();
 		} catch (Exception ex) {
 			ex.printStackTrace();
 			Main.logger.print(SeverityLevel.Error, "ワーカーのためのデータ集めに失敗！");
 		}
+	}
+
+	/**
+	 * MIMETYPEが空文字の既存DATA_FILEを実ファイルから判定して埋める。
+	 * unknownで確定した行は毎回読み直さないよう対象にしない。
+	 * 圧縮済み実体は素の型が読めないので対象外。
+	 */
+	private static void backfill_mimetype(SQLC sql) throws Exception {
+		Map<String, SQLValue>[] file_select = sql.select_execute(
+			"SELECT `ID` FROM `DATA_FILE` WHERE `MIMETYPE` = '' AND `COMPRESS` = ?;",
+			new Object[] { CompressType.None.v }
+		);
+		if (file_select.length == 0) return;
+
+		int count = 0;
+		for (Map<String, SQLValue> row : file_select) {
+			long file_id = row.get("ID").as_long();
+			Path path = Config.Dir.Data.resolve(String.valueOf(file_id));
+			if (Files.exists(path) == false) continue;
+
+			//拡張子の補助にリンク名を1件借りる
+			String name = null;
+			Map<String, SQLValue>[] link_select = sql.select_execute(
+				"SELECT `NAME` FROM `DATA_LINK` WHERE `FILE` = ? LIMIT 1;",
+				new Object[] { file_id }
+			);
+			if (link_select.length > 0) name = link_select[0].get("NAME").as_string();
+
+			String mimetype = MimeType.detect(path, name);
+			sql.update_execute("UPDATE `DATA_FILE` SET `MIMETYPE` = ? WHERE `ID` = ?;", new Object[] { mimetype, file_id });
+			count += 1;
+		}
+		sql.commit();
+		Main.logger.print(SeverityLevel.Informational, "[ FILER ] MimeType未判定のファイル" + count + "件を遡及判定しました");
 	}
 
 	/**
@@ -104,9 +141,16 @@ public class FilerWorker {
 			FileInputStream fis = new FileInputStream(path.toFile());
 			phase += 1;
 
-			//ハッシュ値計算(フェーズ1)
+			//ハッシュ値計算(フェーズ1)。ついでにMimeType判定用の先頭も取る
+			byte[] head = new byte[MimeType.HEAD_SIZE];
+			int head_length = 0;
 			while ( ( rl = fis.read(buffer) ) != -1 ) {
 				digest.update(buffer, 0, rl);
+				if (head_length < MimeType.HEAD_SIZE) {
+					int copy_length = Math.min(rl, MimeType.HEAD_SIZE - head_length);
+					System.arraycopy(buffer, 0, head, head_length, copy_length);
+					head_length += copy_length;
+				}
 			}
 			fis.close();
 			phase += 1;
@@ -121,8 +165,14 @@ public class FilerWorker {
 			phase += 1;
 
 			try {
+				//MimeType判定（拡張子の補助にリンク名を使う）
+				String link_name = null;
+				Map<String, SQLValue>[] link_select = sql.select_execute("SELECT `NAME` FROM `DATA_LINK` WHERE `ID` = ?;", new Object[] { link_id });
+				if (link_select.length > 0) link_name = link_select[0].get("NAME").as_string();
+				String mimetype = MimeType.detect(head, head_length, link_name);
+
 				//ファイルテーブルから、ハッシュ値で検索をかける(フェーズ4)
-				Map<String, SQLValue>[] file_select = sql.select_execute("SELECT `ID` FROM `DATA_FILE` WHERE `HASH` = ?;", new Object[] { hash });
+				Map<String, SQLValue>[] file_select = sql.select_execute("SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `HASH` = ?;", new Object[] { hash });
 				phase += 1;
 
 				//同じハッシュ値のファイルは有る？
@@ -132,7 +182,7 @@ public class FilerWorker {
 
 					//無いので新規にファイルを登録する(フェーズ5)
 					sql.update_execute("INSERT INTO `DATA_FILE` (`ID`, `COMPRESS`, `MIMETYPE`, `SIZE`, `HASH`) VALUES (?, ?, ?, ?, ?)", new Object[] {
-						file_id, CompressType.None.v, "", path.toFile().length(), hash
+						file_id, CompressType.None.v, mimetype, path.toFile().length(), hash
 					});
 					phase += 1;
 
@@ -148,6 +198,13 @@ public class FilerWorker {
 				} else {
 					//有る
 					long file_id = file_select[0].get("ID").as_long();
+
+					//既存ファイルのMimeTypeが未判定なら今回の判定で埋める
+					String existing_mimetype = null;
+					if (file_select[0].get("MIMETYPE").is_null() == false) existing_mimetype = file_select[0].get("MIMETYPE").as_string();
+					if (MimeType.is_unknown(existing_mimetype) && MimeType.is_unknown(mimetype) == false) {
+						sql.update_execute("UPDATE `DATA_FILE` SET `MIMETYPE` = ? WHERE `ID` = ?;", new Object[] { mimetype, file_id });
+					}
 
 					//あるのでリンクをファイルに紐付ける(フェーズ5)
 					sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id, link_id });

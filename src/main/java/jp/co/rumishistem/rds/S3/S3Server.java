@@ -29,6 +29,7 @@ import jp.co.rumishistem.libjrumiserver.SnowFlake;
 import jp.co.rumishistem.rds.Config;
 import jp.co.rumishistem.rds.FilerWorker;
 import jp.co.rumishistem.rds.Main;
+import jp.co.rumishistem.rds.MimeType;
 import jp.co.rumishistem.rds.Type.CompressType;
 import org.bouncycastle.crypto.digests.Blake3Digest;
 import su.rumishistem.rumi_java_logger.SeverityLevel;
@@ -541,6 +542,9 @@ public class S3Server {
 		Blake3Digest blake3 = new Blake3Digest(256);
 		MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
 		long size = 0;
+		//MimeType判定用の先頭も取る
+		byte[] head = new byte[MimeType.HEAD_SIZE];
+		int head_length = 0;
 		try (OutputStream out = Files.newOutputStream(tmp_path)) {
 			byte[] buffer = new byte[65536];
 			int length;
@@ -549,6 +553,20 @@ public class S3Server {
 				blake3.update(buffer, 0, length);
 				sha256.update(buffer, 0, length);
 				size += length;
+				if (head_length < MimeType.HEAD_SIZE) {
+					int copy_length = Math.min(length, MimeType.HEAD_SIZE - head_length);
+					System.arraycopy(buffer, 0, head, head_length, copy_length);
+					head_length += copy_length;
+				}
+			}
+		}
+		//DATA_FILE.MIMETYPEは実体の型として判定結果を入れる。
+		//クライアント申告のContent-TypeはDATA_LINK側に残し、判定不能時のみ申告を借りる
+		String entity_mimetype = MimeType.detect(head, head_length, key);
+		if (MimeType.is_unknown(entity_mimetype)) {
+			String declared = content_type.split(";")[0].trim().toLowerCase();
+			if (declared.equals("application/octet-stream") == false && declared.equals("") == false) {
+				entity_mimetype = declared;
 			}
 		}
 		byte[] hash = new byte[32];
@@ -595,15 +613,16 @@ public class S3Server {
 				if (file_select.length > 0) {
 					file_id = long_value(file_select[0].get("ID"));
 					Files.deleteIfExists(tmp_path);
-					String mimetype = file_select[0].get("MIMETYPE").as_string();
-					if ((mimetype == null || mimetype.equals("")) && content_type.equals("application/octet-stream") == false) {
-						sql.update_execute("UPDATE `DATA_FILE` SET `MIMETYPE` = ? WHERE `ID` = ?;", new Object[] { content_type, file_id });
+					String mimetype = null;
+					if (file_select[0].get("MIMETYPE").is_null() == false) mimetype = file_select[0].get("MIMETYPE").as_string();
+					if (MimeType.is_unknown(mimetype) && MimeType.is_unknown(entity_mimetype) == false) {
+						sql.update_execute("UPDATE `DATA_FILE` SET `MIMETYPE` = ? WHERE `ID` = ?;", new Object[] { entity_mimetype, file_id });
 					}
 				} else {
 					file_id = SnowFlake.gen();
 					sql.update_execute(
 						"INSERT INTO `DATA_FILE` (`ID`, `COMPRESS`, `MIMETYPE`, `SIZE`, `HASH`) VALUES (?, ?, ?, ?, ?);",
-						new Object[] { file_id, CompressType.None.v, content_type, size, hash }
+						new Object[] { file_id, CompressType.None.v, entity_mimetype, size, hash }
 					);
 					Files.move(tmp_path, Config.Dir.Data.resolve(String.valueOf(file_id)), StandardCopyOption.REPLACE_EXISTING);
 				}
@@ -842,10 +861,11 @@ public class S3Server {
 				throw new S3Exception("NoSuchKey", 404, "キーが存在しません");
 			}
 			LinkInfo info = row_to_info(select[0]);
-			if (select[0].get("MIMETYPE").is_null() == false) {
+			//unknown・空文字はContent-Typeとして出さない。リンク側の申告があればそちら優先
+			if (select[0].get("MIMETYPE").is_null() == false && MimeType.is_unknown(select[0].get("MIMETYPE").as_string()) == false) {
 				info.mimetype = select[0].get("MIMETYPE").as_string();
 			}
-			if (select[0].get("CONTENT_TYPE").is_null() == false) {
+			if (select[0].get("CONTENT_TYPE").is_null() == false && select[0].get("CONTENT_TYPE").as_string().trim().equals("") == false) {
 				info.mimetype = select[0].get("CONTENT_TYPE").as_string();
 			}
 			if (select[0].get("CACHE_CONTROL").is_null() == false) info.cache_control = select[0].get("CACHE_CONTROL").as_string();

@@ -282,8 +282,9 @@ public class GetServer {
 
 			LinkInfo info = new LinkInfo();
 			info.mimetype = "application/octet-stream";
-			if (row.get("MIMETYPE").is_null() == false) info.mimetype = row.get("MIMETYPE").as_string();
-			if (row.get("CONTENT_TYPE").is_null() == false) info.mimetype = row.get("CONTENT_TYPE").as_string();
+			//unknown・空文字はContent-Typeとして出さない。リンク側の申告があればそちら優先
+			if (row.get("MIMETYPE").is_null() == false && MimeType.is_unknown(row.get("MIMETYPE").as_string()) == false) info.mimetype = row.get("MIMETYPE").as_string();
+			if (row.get("CONTENT_TYPE").is_null() == false && row.get("CONTENT_TYPE").as_string().trim().equals("") == false) info.mimetype = row.get("CONTENT_TYPE").as_string();
 			if (row.get("CACHE_CONTROL").is_null() == false) info.cache_control = row.get("CACHE_CONTROL").as_string();
 			if (row.get("CONTENT_DISPOSITION").is_null() == false) info.content_disposition = row.get("CONTENT_DISPOSITION").as_string();
 			if (row.get("CONTENT_ENCODING").is_null() == false) info.content_encoding = row.get("CONTENT_ENCODING").as_string();
