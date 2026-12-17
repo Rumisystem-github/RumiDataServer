@@ -1,5 +1,6 @@
 package jp.co.rumishistem.rds;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -253,13 +254,31 @@ public class GetServer {
 				return;
 			}
 
-			LinkInfo info = find_public_link(bucket, name);
-			if (info == null || Files.exists(info.path) == false) {
-				send_status_quiet(exchange, 404);
-				return;
+			//圧縮ワーカーはCOMPRESS列のcommit後に素の実体を消すため、DBを読んだ直後に
+			//実体が圧縮済み（_CP）へ切り替わって素が消えることがある（バースト時の
+			//ローテーション待ちで窓が広がる）。実体が無ければDBを読み直して1回だけ再試行し、
+			//それでも無ければ404にする（存在を漏らさない）
+			for (int attempt = 0; attempt < 2; attempt++) {
+				LinkInfo info = find_public_link(bucket, name);
+				if (info == null || Files.exists(info.path) == false) {
+					if (info != null) {
+						Main.logger.print(SeverityLevel.Error, "[ GET ] リンクの実体がありません: " + info.path);
+					}
+					send_status_quiet(exchange, 404);
+					return;
+				}
+				try {
+					send_file(exchange, info, method.equals("HEAD"));
+					return;
+				} catch (FileNotFoundException ex) {
+					//応答ヘッダーを送る前の実体消失だけがここに来る（send_file側で保証）
+					if (attempt == 1) {
+						Main.logger.print(SeverityLevel.Error, "[ GET ] リンクの実体がありません: " + ex.getMessage());
+						send_status_quiet(exchange, 404);
+						return;
+					}
+				}
 			}
-
-			send_file(exchange, info, method.equals("HEAD"));
 		} catch (Exception ex) {
 			ex.printStackTrace();
 			send_status_quiet(exchange, 500);
@@ -350,6 +369,12 @@ public class GetServer {
 		exchange.getResponseHeaders().set("Last-Modified",
 			DateTimeFormatter.RFC_1123_DATE_TIME.withZone(ZoneOffset.UTC).format(last_modified(info.path)));
 
+		//実体が圧縮確定等で消えていたら、ヘッダーを送る前にFileNotFoundExceptionで
+		//呼び出し側へ戻し、DBを読み直して再試行させる
+		if (Files.exists(info.path) == false) {
+			throw new FileNotFoundException(info.path.toString());
+		}
+
 		//If-None-Matchが一致したら304（本文を送らない）
 		String if_none_match = header_first(exchange, "if-none-match");
 		if (if_none_match != null && (if_none_match.equals(etag) || if_none_match.equals("*"))) {
@@ -424,34 +449,40 @@ public class GetServer {
 			exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + total);
 		}
 
-		//同一ファイルは最大MaxClientPerFileクライアントずつ、1ブロックずつローテーションで送る
-		ClientSlot slot = acquire_slot(info.path.toString());
-		if (slot == null) {
-			//待ち行列が溢れた、または待ち時間切れ
-			exchange.getResponseHeaders().set("Retry-After", "5");
-			send_status_quiet(exchange, 503);
-			return;
-		}
-		try {
-			int status = 200;
-			if (range) status = 206;
-			exchange.sendResponseHeaders(status, length);
-			try (InputStream in = Compress.open_input(served_path, served_type); OutputStream out = exchange.getResponseBody()) {
-				in.skipNBytes(start);
-				byte[] buffer = new byte[Config.Get.BlockSize];
-				long remain = length;
-				while (remain > 0) {
-					int read = in.read(buffer, 0, (int)Math.min(buffer.length, remain));
-					if (read < 0) break;
-					wait_turn(slot);
-					out.write(buffer, 0, read);
-					out.flush();
-					pass_turn(slot);
-					remain -= read;
-				}
+		//実体はローテーション待ちの前に開く。待ちの間に圧縮が確定して素が消えても、
+		//開いたままのファイルからは読み続けられる。開く時点で既に無ければ
+		//FileNotFoundExceptionで呼び出し側へ戻し、DBを読み直して再試行させる
+		//（応答ヘッダーはまだ送っていない）
+		try (InputStream in = Compress.open_input(served_path, served_type)) {
+			//同一ファイルは最大MaxClientPerFileクライアントずつ、1ブロックずつローテーションで送る
+			ClientSlot slot = acquire_slot(info.path.toString());
+			if (slot == null) {
+				//待ち行列が溢れた、または待ち時間切れ
+				exchange.getResponseHeaders().set("Retry-After", "5");
+				send_status_quiet(exchange, 503);
+				return;
 			}
-		} finally {
-			release_slot(slot);
+			try {
+				int status = 200;
+				if (range) status = 206;
+				exchange.sendResponseHeaders(status, length);
+				try (OutputStream out = exchange.getResponseBody()) {
+					in.skipNBytes(start);
+					byte[] buffer = new byte[Config.Get.BlockSize];
+					long remain = length;
+					while (remain > 0) {
+						int read = in.read(buffer, 0, (int)Math.min(buffer.length, remain));
+						if (read < 0) break;
+						wait_turn(slot);
+						out.write(buffer, 0, read);
+						out.flush();
+						pass_turn(slot);
+						remain -= read;
+					}
+				}
+			} finally {
+				release_slot(slot);
+			}
 		}
 	}
 

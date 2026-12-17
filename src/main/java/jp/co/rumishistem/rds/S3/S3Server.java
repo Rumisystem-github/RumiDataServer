@@ -1,5 +1,6 @@
 package jp.co.rumishistem.rds.S3;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -887,18 +888,31 @@ public class S3Server {
 	}
 
 	private static void get_object(HttpExchange exchange, String bucket, String key, boolean head_only, String request_id) throws Exception {
-		Path[] temp_holder = new Path[1];
-		try {
-			get_object_inner(exchange, bucket, key, head_only, request_id, temp_holder);
-		} finally {
-			if (temp_holder[0] != null) Files.deleteIfExists(temp_holder[0]);
+		//圧縮ワーカーはCOMPRESS列のcommit後に素の実体を消すため、DBを読んだ直後に
+		//実体が圧縮済み（_CP）へ切り替わって素が消えることがある。実体が無ければ
+		//DBを読み直して1回だけ再試行し、それでも無ければNoSuchKeyにする
+		for (int attempt = 0; attempt < 2; attempt++) {
+			Path[] temp_holder = new Path[1];
+			try {
+				get_object_inner(exchange, bucket, key, head_only, request_id, temp_holder);
+				return;
+			} catch (FileNotFoundException ex) {
+				//応答ヘッダーを送る前の実体消失だけがここに来る（get_object_inner側で保証）
+				if (attempt == 1) {
+					Main.logger.print(SeverityLevel.Error, "[ S3 ] オブジェクトの実体がありません: " + ex.getMessage());
+					throw new S3Exception("NoSuchKey", 404, "実体ファイルがありません");
+				}
+			} finally {
+				if (temp_holder[0] != null) Files.deleteIfExists(temp_holder[0]);
+			}
 		}
 	}
 
 	private static void get_object_inner(HttpExchange exchange, String bucket, String key, boolean head_only, String request_id, Path[] temp_holder) throws Exception {
 		LinkInfo info = find_object(bucket, key);
 		if (Files.exists(info.path) == false) {
-			throw new S3Exception("NoSuchKey", 404, "実体ファイルがありません");
+			//圧縮確定で実体が切り替わった可能性があるので、呼び出し側で読み直させる
+			throw new FileNotFoundException(info.path.toString());
 		}
 		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く。
 		//JPEG XL実体は非可逆で、配信時にJPEGへ再エンコードした一時ファイルから送る
@@ -971,22 +985,29 @@ public class S3Server {
 		}
 
 		if (head_only) {
+			if (Files.exists(info.path) == false) {
+				throw new FileNotFoundException(info.path.toString());
+			}
 			exchange.getResponseHeaders().set("Content-Length", String.valueOf(total));
 			exchange.sendResponseHeaders(200, -1);
 			return;
 		}
-		int status = 200;
-		if (range) status = 206;
-		exchange.sendResponseHeaders(status, length);
-		try (InputStream in = Compress.open_input(served_path, served_type); OutputStream out = exchange.getResponseBody()) {
-			in.skipNBytes(start);
-			byte[] buffer = new byte[65536];
-			long remain = length;
-			while (remain > 0) {
-				int read = in.read(buffer, 0, (int)Math.min(buffer.length, remain));
-				if (read < 0) break;
-				out.write(buffer, 0, read);
-				remain -= read;
+		//実体は応答ヘッダーを送る前に開く。開く時点で無ければFileNotFoundExceptionで
+		//呼び出し側へ戻し、DBを読み直して再試行させる
+		try (InputStream in = Compress.open_input(served_path, served_type)) {
+			int status = 200;
+			if (range) status = 206;
+			exchange.sendResponseHeaders(status, length);
+			try (OutputStream out = exchange.getResponseBody()) {
+				in.skipNBytes(start);
+				byte[] buffer = new byte[65536];
+				long remain = length;
+				while (remain > 0) {
+					int read = in.read(buffer, 0, (int)Math.min(buffer.length, remain));
+					if (read < 0) break;
+					out.write(buffer, 0, read);
+					remain -= read;
+				}
 			}
 		}
 	}
