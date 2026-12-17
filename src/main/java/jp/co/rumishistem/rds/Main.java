@@ -41,6 +41,14 @@ public class Main {
 
 		Filer.start();
 
+		//TODO:移管完了後に消す。旧RDSからの移行を裏で回す
+		new Thread(new Runnable() {
+			@Override
+			public void run() {
+				OldRdsMigration.start();
+			}
+		}).start();
+
 		//S3互換サーバー
 		new Thread(new Runnable() {
 			@Override

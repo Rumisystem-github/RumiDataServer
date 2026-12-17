@@ -44,4 +44,15 @@ public class FilerUploadSession {
 	public void end() throws IOException {
 		fos.close();
 	}
+
+	/**
+	 * 取消し。tmpファイルを消す
+	 */
+	public void cancel() throws IOException {
+		try {
+			fos.close();
+		} finally {
+			Files.deleteIfExists(Config.Dir.Tmp.resolve(String.valueOf(link_id)));
+		}
+	}
 }

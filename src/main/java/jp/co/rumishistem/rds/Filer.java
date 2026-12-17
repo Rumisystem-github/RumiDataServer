@@ -72,18 +72,40 @@ public class Filer {
 
 		SQLC sql = SQL.new_connection();
 
-		sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?, ?);", new Object[] {
-			session.link_id,
-			session.is_public,
-			session.bucket,
-			session.name
-		});
+		try {
+			sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?, ?);", new Object[] {
+				session.link_id,
+				session.is_public,
+				session.bucket,
+				session.name
+			});
 
-		sql.commit();
-		sql.close();
+			sql.commit();
+		} catch (SQLException ex) {
+			//セッションは残す。呼び出し側がupload_cancelで掃除する
+			sql.rollback();
+			throw ex;
+		} finally {
+			sql.close();
+		}
 
 		upload_session.remove(id);
 		FilerWorker.add_process_queue(session.link_id);
+	}
+
+	/**
+	 * アップロードを取り消す。セッションとtmpファイルを消す
+	 *
+	 * @param id ID
+	 */
+	public static void upload_cancel(UUID id) {
+		final FilerUploadSession session = upload_session.remove(id);
+		if (session == null) return;
+		try {
+			session.cancel();
+		} catch (IOException ex) {
+			ex.printStackTrace();
+		}
 	}
 
 	/**
