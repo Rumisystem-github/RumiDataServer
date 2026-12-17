@@ -165,6 +165,17 @@ public class Main {
 			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN `IS_PUBLIC` BOOLEAN NOT NULL DEFAULT FALSE COMMENT '公開' AFTER `IS_DELETED`;")
 		);
 
+		//V9
+		SQLMigrationer.add(
+			//バケット名をS3の上限63文字まで広げ（rumimisskeyが11文字で入らなかった）、
+			//リンクのバケットをバケットテーブルへの外部キーにする。既存のバケット値を先に登録する
+			//両テーブルともutf8mb4_binなので照合順序はそのまま合う
+			new MigrationSQLSCript("INSERT IGNORE INTO `DATA_BUCKET` (`NAME`) SELECT DISTINCT `BUCKET` FROM `DATA_LINK`;"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_BUCKET` MODIFY `NAME` VARCHAR(63) NOT NULL COMMENT 'バケット名';"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` MODIFY `BUCKET` VARCHAR(63) NOT NULL COMMENT 'バケット名';"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD CONSTRAINT `fk_data_link_bucket` FOREIGN KEY (`BUCKET`) REFERENCES `DATA_BUCKET` (`NAME`);")
+		);
+
 		try {
 			SQLMigrationer.migration("DATA");
 		} catch (Exception ex) {

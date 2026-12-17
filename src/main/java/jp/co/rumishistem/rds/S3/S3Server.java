@@ -42,7 +42,7 @@ import su.rumishistem.rumi_java_sql.SQLValue;
  * S3互換サーバー。
  * path-style（http://host:port/bucket/key）を基本とし、
  * Config.iniの[S3] DOMAINを設定した場合はvirtual-host-styleも受ける。
- * バケットはDATA_BUCKET登録テーブルと、既存DATA_LINKのBUCKET値の和集合。
+ * バケットはDATA_BUCKET登録テーブルで管理し、DATA_LINK.BUCKETはそこへの外部キー。
  * オブジェクト実体はDATA_FILE/Data配下、リンクはDATA_LINKで管理する。
  */
 public class S3Server {
@@ -286,10 +286,6 @@ public class S3Server {
 			for (Map<String, SQLValue> row : select) {
 				bucket_map.put(row.get("NAME").as_string(), true);
 			}
-			select = sql.select_execute("SELECT DISTINCT `BUCKET` FROM `DATA_LINK` WHERE `IS_DELETED` = 0;", new Object[0]);
-			for (Map<String, SQLValue> row : select) {
-				bucket_map.put(row.get("BUCKET").as_string(), true);
-			}
 		} finally {
 			sql.close();
 		}
@@ -333,7 +329,7 @@ public class S3Server {
 				throw new S3Exception("NoSuchBucket", 404, "バケットが存在しません");
 			}
 			Map<String, SQLValue>[] select = sql.select_execute(
-				"SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `IS_DELETED` = 0 LIMIT 1;",
+				"SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? LIMIT 1;",
 				new Object[] { bucket }
 			);
 			if (select.length > 0) {
@@ -361,15 +357,14 @@ public class S3Server {
 	}
 
 	private static boolean bucket_exists(SQLC sql, String bucket) throws Exception {
+		//DATA_LINK.BUCKETはDATA_BUCKETへの外部キーなので、登録テーブルだけ見ればよい
 		Map<String, SQLValue>[] select = sql.select_execute("SELECT `NAME` FROM `DATA_BUCKET` WHERE `NAME` = ?;", new Object[] { bucket });
-		if (select.length > 0) return true;
-		select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `IS_DELETED` = 0 LIMIT 1;", new Object[] { bucket });
 		return select.length > 0;
 	}
 
 	private static void validate_bucket_name(String bucket) throws S3Exception {
-		if (bucket.length() < 3 || bucket.length() > 10) {
-			throw new S3Exception("InvalidBucketName", 400, "バケット名は3〜10文字です（DATA_LINK.BUCKETの制約）");
+		if (bucket.length() < 3 || bucket.length() > 63) {
+			throw new S3Exception("InvalidBucketName", 400, "バケット名は3〜63文字です");
 		}
 		if (bucket.matches("[a-z0-9][a-z0-9.\\-]*[a-z0-9]") == false || bucket.contains("..")) {
 			throw new S3Exception("InvalidBucketName", 400, "バケット名が不正です");

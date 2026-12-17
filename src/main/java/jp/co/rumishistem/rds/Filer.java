@@ -73,6 +73,8 @@ public class Filer {
 		SQLC sql = SQL.new_connection();
 
 		try {
+			//バケットは外部キー先なので、未登録なら自動登録する
+			sql.update_execute("INSERT IGNORE INTO `DATA_BUCKET` (`NAME`) VALUES (?);", new Object[] { session.bucket });
 			sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?, ?);", new Object[] {
 				session.link_id,
 				session.is_public,
