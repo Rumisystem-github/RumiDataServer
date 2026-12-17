@@ -279,6 +279,13 @@ public class GetServer {
 					}
 				}
 			}
+		} catch (IOException ex) {
+			if (is_client_disconnect(ex)) {
+				//Range切り替え等でクライアントが切るのは正常挙動なので何も出さない
+			} else {
+				ex.printStackTrace();
+				send_status_quiet(exchange, 500);
+			}
 		} catch (Exception ex) {
 			ex.printStackTrace();
 			send_status_quiet(exchange, 500);
@@ -480,6 +487,10 @@ public class GetServer {
 						remain -= read;
 					}
 				}
+			} catch (IOException ex) {
+				if (is_client_disconnect(ex) == false) throw ex;
+				//動画のRange切り替え等でクライアントが切るのは正常挙動なので何も出さない。
+				//ローテーションの枠はfinallyのrelease_slotで返り、番も次の相手へ回る
 			} finally {
 				release_slot(slot);
 			}
@@ -623,6 +634,12 @@ public class GetServer {
 			sb.append(S3Auth.url_decode(segment_list[i]));
 		}
 		return sb.toString();
+	}
+
+	//クライアント切断によるIOExceptionか。配信中のBroken pipe等は異常ではない
+	private static boolean is_client_disconnect(IOException ex) {
+		String message = String.valueOf(ex.getMessage());
+		return message.contains("Broken pipe") || message.contains("Connection reset");
 	}
 
 	private static void send_status_quiet(HttpExchange exchange, int status) {

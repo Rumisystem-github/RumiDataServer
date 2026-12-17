@@ -155,6 +155,13 @@ public class S3Server {
 			send_error_quiet(exchange, ex.status, ex.code, ex.getMessage(), request_id);
 		} catch (S3Exception ex) {
 			send_error_quiet(exchange, ex.status, ex.code, ex.getMessage(), request_id);
+		} catch (IOException ex) {
+			if (is_client_disconnect(ex)) {
+				//Range切り替え等でクライアントが切るのは正常挙動なので何も出さない
+			} else {
+				ex.printStackTrace();
+				send_error_quiet(exchange, 500, "InternalError", String.valueOf(ex.getMessage()), request_id);
+			}
 		} catch (Exception ex) {
 			ex.printStackTrace();
 			send_error_quiet(exchange, 500, "InternalError", String.valueOf(ex.getMessage()), request_id);
@@ -1009,6 +1016,9 @@ public class S3Server {
 					remain -= read;
 				}
 			}
+		} catch (IOException ex) {
+			if (is_client_disconnect(ex) == false) throw ex;
+			//動画のRange切り替え等でクライアントが切るのは正常挙動なので何も出さない
 		}
 	}
 
@@ -1162,6 +1172,12 @@ public class S3Server {
 	private static void send_empty(HttpExchange exchange, int status, String request_id) throws IOException {
 		exchange.getResponseHeaders().set("x-amz-request-id", request_id);
 		exchange.sendResponseHeaders(status, -1);
+	}
+
+	//クライアント切断によるIOExceptionか。配信中のBroken pipe等は異常ではない
+	private static boolean is_client_disconnect(IOException ex) {
+		String message = String.valueOf(ex.getMessage());
+		return message.contains("Broken pipe") || message.contains("Connection reset");
 	}
 
 	private static void send_error_quiet(HttpExchange exchange, int status, String code, String message, String request_id) {
