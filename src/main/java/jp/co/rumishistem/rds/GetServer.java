@@ -195,6 +195,7 @@ public class GetServer {
 		try {
 			Files.createDirectories(Config.Dir.Tmp);
 			Files.createDirectories(Config.Dir.Data);
+			Compress.init_decode_cache();
 
 			connection_semaphore = new Semaphore(Config.Get.MaxConnection);
 

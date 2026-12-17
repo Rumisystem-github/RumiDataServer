@@ -178,6 +178,18 @@ public class Compress {
 		return in;
 	}
 
+	//配信展開キャッシュの置き場所。Dir.Tmp配下
+	public static Path decode_cache_dir() {
+		return Config.Dir.Tmp.resolve("decode_cache");
+	}
+
+	//起動時にキャッシュ置き場を作っておく（圧縮画像の配信が来る前でも
+	//置き場所を目視確認できるようにするため）。定期掃除もここで始める
+	public static void init_decode_cache() throws IOException {
+		Files.createDirectories(decode_cache_dir());
+		start_decode_cache_sweeper();
+	}
+
 	/**
 	 * JPEG XL・AVIF実体を配信形式へ展開したファイルを返す。展開は外部コマンドで重く、
 	 * 同じ実体へアクセスが集中するとローテーション制限の手前で展開が並列に走って
@@ -205,7 +217,7 @@ public class Compress {
 		}
 		String key = src.getFileName() + "_" + type + "_" + quality + "_"
 			+ Files.size(src) + "_" + Files.getLastModifiedTime(src).toMillis() + suffix;
-		Path cache_dir = Config.Dir.Tmp.resolve("decode_cache");
+		Path cache_dir = decode_cache_dir();
 		Path cached = cache_dir.resolve(key);
 		start_decode_cache_sweeper();
 		ReentrantLock lock = decode_lock(key);
@@ -250,7 +262,8 @@ public class Compress {
 	}
 
 	//最終アクセスからTTL（既定24時間）を過ぎた展開キャッシュを定期的に消す。
-	//アクセスが無い期間も掃除できるよう、最初の配信展開時にデーモンスレッドを1本立て、
+	//アクセスが無い期間も掃除できるよう、起動時（init_decode_cache）か最初の配信展開時に
+	//デーモンスレッドを1本立て、
 	//起動直後にも1回掃除する（再起動前に溜まった期限切れを残さないため）
 	private static void start_decode_cache_sweeper() {
 		if (decode_cache_sweeper_started.compareAndSet(false, true) == false) return;
@@ -258,7 +271,7 @@ public class Compress {
 			@Override
 			public void run() {
 				while (true) {
-					evict_decode_cache(Config.Dir.Tmp.resolve("decode_cache"), null);
+					evict_decode_cache(decode_cache_dir(), null);
 					try {
 						Thread.sleep(3600_000L);
 					} catch (InterruptedException ex) {
@@ -863,8 +876,10 @@ public class Compress {
 	private final static int TOOL_TIMEOUT_SEC = 600;
 
 	private static void run_tool(String[] command) throws IOException {
-		//出力は一時ファイルへ逃がす（パイプ詰まりとタイムアウト判定のため）
-		Path log_path = Files.createTempFile("rds_tool_", ".log");
+		//出力は一時ファイルへ逃がす（パイプ詰まりとタイムアウト判定のため）。
+		//置き場所はシステムの/tmpではなくDir.Tmp配下に揃える
+		Files.createDirectories(Config.Dir.Tmp);
+		Path log_path = Files.createTempFile(Config.Dir.Tmp, "rds_tool_", ".log");
 		try {
 			Process process;
 			try {

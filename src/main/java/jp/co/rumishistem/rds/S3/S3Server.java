@@ -92,6 +92,7 @@ public class S3Server {
 		try {
 			Files.createDirectories(Config.Dir.Tmp);
 			Files.createDirectories(Config.Dir.Data);
+			Compress.init_decode_cache();
 
 			HttpServer server = HttpServer.create(new InetSocketAddress(Config.S3.Host, Config.S3.Port), 0);
 			server.createContext("/", new HttpHandler() {
