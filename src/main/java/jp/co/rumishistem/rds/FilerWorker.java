@@ -588,8 +588,11 @@ public class FilerWorker {
 					sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id, link_id });
 					phase += 1;
 
-					//tmpにあるリンクをファイルとして移動する(フェーズ7)
-					Files.move(path, Config.Dir.Data.resolve(String.valueOf(file_id)));
+					//tmpにあるリンクをファイルとして複写する(フェーズ7)。
+					//移動ではなく複写なのは、commit前に落ちてもtmpが残って再処理できる形にするため。
+					//tmpの削除はcommit後。commit前に消すと、ロールバック時に未処理リンクだけ残って
+					//実体がどこにも無いまま二度と処理されなくなる
+					Files.copy(path, Config.Dir.Data.resolve(String.valueOf(file_id)), StandardCopyOption.REPLACE_EXISTING);
 					phase += 1;
 
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を処理し、ファイル<" + file_id + ">として新規登録しました");
@@ -608,14 +611,21 @@ public class FilerWorker {
 					sql.update_execute("UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id, link_id });
 					phase += 1;
 
-					//既存のtmpにあるリンクを削除する(フェーズ6)
-					Files.delete(path);
+					//既存のtmpにあるリンクの削除はcommit後(フェーズ6)。理由は新規登録側と同じ
 					phase += 1;
 
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を処理し、ファイル<" + file_id + ">に紐づけました。");
 				}
 
 				sql.commit();
+
+				//commitが確定してからtmpを消す。ここで落ちても処理済みリンクと実体は残り、
+				//tmpの残骸が残るだけ（再処理はされない）。消せなくても処理自体は成功扱い
+				try {
+					Files.deleteIfExists(path);
+				} catch (Exception ex) {
+					ex.printStackTrace();
+				}
 
 				//圧縮キューへ（テキスト・JPEGかどうかの対象判定はcompress_work側）
 				compress_queue.put(file_id);
@@ -646,20 +656,23 @@ public class FilerWorker {
 
 				//同じファイルIDを参照しているリンクが有るか？
 				Map<String, SQLValue>[] link_fileid_select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `FILE` = ?;", new Object[] { file_id });
-				if (link_fileid_select.length == 0) {
+				boolean delete_entity = link_fileid_select.length == 0;
+				if (delete_entity) {
 					//参照しているファイルはないのでファイルも消す
 					sql.update_execute("DELETE FROM `DATA_FILE` WHERE `ID` = ? LIMIT 1;", new Object[] { file_id });
+				}
 
-					//データも物理削除（素と圧縮済みの両方）
+				sql.commit();
+
+				//実体の物理削除はcommit後。commit前に消すと、ロールバック時に行だけ戻って
+				//実体の無い壊れたリンクが残る。commit後に落ちた場合は孤児実体が残るだけ
+				if (delete_entity) {
 					Files.deleteIfExists(Compress.entity_path(file_id, CompressType.None));
 					Files.deleteIfExists(Compress.entity_path(file_id, CompressType.Zstd));
-
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を削除し、ファイル<"+file_id+">を物理削除しました");
 				} else {
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を物理削除しました");
 				}
-
-				sql.commit();
 			} catch (Exception ex) {
 				sql.rollback();
 				throw ex;

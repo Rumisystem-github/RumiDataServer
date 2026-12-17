@@ -618,7 +618,7 @@ public class S3Server {
 				long file_id;
 				if (file_select.length > 0) {
 					file_id = long_value(file_select[0].get("ID"));
-					Files.deleteIfExists(tmp_path);
+					//tmpの削除はcommit後。commit前に消すとロールバック時に再試行の元が無くなる
 					String mimetype = null;
 					if (file_select[0].get("MIMETYPE").is_null() == false) mimetype = file_select[0].get("MIMETYPE").as_string();
 					if (MimeType.is_unknown(mimetype) && MimeType.is_unknown(entity_mimetype) == false) {
@@ -630,7 +630,8 @@ public class S3Server {
 						"INSERT INTO `DATA_FILE` (`ID`, `COMPRESS`, `MIMETYPE`, `SIZE`, `HASH`) VALUES (?, ?, ?, ?, ?);",
 						new Object[] { file_id, CompressType.None.v, entity_mimetype, size, hash }
 					);
-					Files.move(tmp_path, Config.Dir.Data.resolve(String.valueOf(file_id)), StandardCopyOption.REPLACE_EXISTING);
+					//移動ではなく複写。commit前に落ちてもtmpが残り、孤児実体が残るだけで済む
+					Files.copy(tmp_path, Config.Dir.Data.resolve(String.valueOf(file_id)), StandardCopyOption.REPLACE_EXISTING);
 				}
 
 				if (link_id == null) {
@@ -644,10 +645,17 @@ public class S3Server {
 						"UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1, `IS_DELETED` = 0, `IS_PUBLIC` = ?, `CONTENT_TYPE` = ?, `CACHE_CONTROL` = ?, `CONTENT_DISPOSITION` = ?, `CONTENT_ENCODING` = ? WHERE `ID` = ?;",
 						new Object[] { file_id, is_public, content_type, cache_control, content_disposition, content_encoding, link_id }
 					);
-					//未処理だった旧tmpが残っていれば消す
-					Files.deleteIfExists(Config.Dir.Tmp.resolve(String.valueOf(link_id)));
 				}
 				sql.commit();
+
+				//commit後にtmpを消す（重複排除・新規登録とも）。未処理だった旧tmpもここで消す。
+				//消せなくてもPut自体は成功扱いにする
+				try {
+					Files.deleteIfExists(tmp_path);
+					Files.deleteIfExists(Config.Dir.Tmp.resolve(String.valueOf(link_id)));
+				} catch (Exception ex) {
+					ex.printStackTrace();
+				}
 
 				//テキストならFilerWorkerの圧縮キューへ（対象判定はワーカー側）
 				FilerWorker.add_compress_queue(file_id);
