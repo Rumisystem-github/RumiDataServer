@@ -59,13 +59,13 @@ public class FilerWorker {
 			//処理中
 			Map<String, SQLValue>[] process_select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `IS_PROCESSED` = 0;", new Object[0]);
 			for (Map<String, SQLValue> row : process_select) {
-				process_queue.put(row.get("ID").as_long());
+				process_queue.put(long_value(row.get("ID")));
 			}
 
 			//削除中
 			Map<String, SQLValue>[] deleted_select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `IS_DELETED` = 1;", new Object[0]);
 			for (Map<String, SQLValue> row : deleted_select) {
-				delete_queue.put(row.get("ID").as_long());
+				delete_queue.put(long_value(row.get("ID")));
 			}
 
 			//MimeType未判定（空文字）の既存ファイルを遡及判定する
@@ -83,7 +83,7 @@ public class FilerWorker {
 				String mimetype = null;
 				if (row.get("MIMETYPE").is_null() == false) mimetype = row.get("MIMETYPE").as_string();
 				if (Compress.is_text_mimetype(mimetype)) {
-					compress_queue.put(row.get("ID").as_long());
+					compress_queue.put(long_value(row.get("ID")));
 				}
 			}
 
@@ -108,7 +108,7 @@ public class FilerWorker {
 
 		int count = 0;
 		for (Map<String, SQLValue> row : file_select) {
-			long file_id = row.get("ID").as_long();
+			long file_id = long_value(row.get("ID"));
 			Path path = Config.Dir.Data.resolve(String.valueOf(file_id));
 			if (Files.exists(path) == false) continue;
 
@@ -150,7 +150,7 @@ public class FilerWorker {
 					"SELECT `COMPRESS` FROM `DATA_FILE` WHERE `ID` = ?;",
 					new Object[] { file_id }
 				);
-				if (select.length == 0 || select[0].get("COMPRESS").as_long() == CompressType.None.v) {
+				if (select.length == 0 || long_value(select[0].get("COMPRESS")) == CompressType.None.v) {
 					Files.deleteIfExists(path);
 				} else {
 					//圧縮済みが正なので素の残りを消す
@@ -212,11 +212,11 @@ public class FilerWorker {
 					new Object[] { file_id }
 				);
 				if (select.length == 0) return;
-				if (select[0].get("COMPRESS").as_long() != CompressType.None.v) return;
+				if (long_value(select[0].get("COMPRESS")) != CompressType.None.v) return;
 				String mimetype = null;
 				if (select[0].get("MIMETYPE").is_null() == false) mimetype = select[0].get("MIMETYPE").as_string();
 				if (Compress.is_text_mimetype(mimetype) == false) return;
-				long size = select[0].get("SIZE").as_long();
+				long size = long_value(select[0].get("SIZE"));
 				byte[] hash = select[0].get("HASH").as_byte();
 
 				Path plain_path = Compress.entity_path(file_id, CompressType.None);
@@ -350,7 +350,7 @@ public class FilerWorker {
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を処理し、ファイル<" + file_id + ">として新規登録しました");
 				} else {
 					//有る
-					file_id = file_select[0].get("ID").as_long();
+					file_id = long_value(file_select[0].get("ID"));
 
 					//既存ファイルのMimeTypeが未判定なら今回の判定で埋める
 					String existing_mimetype = null;
@@ -394,7 +394,7 @@ public class FilerWorker {
 				//削除予定のリンクのファイルIDを取る
 				Map<String, SQLValue>[] link_select = sql.select_execute("SELECT `FILE` FROM `DATA_LINK` WHERE `ID` = ?;", new Object[] { link_id });
 				if (link_select.length == 0) return;
-				long file_id = link_select[0].get("FILE").as_long();
+				long file_id = long_value(link_select[0].get("FILE"));
 
 				//リンクを物理削除
 				sql.update_execute("DELETE FROM `DATA_LINK` WHERE `ID` = ? LIMIT 1;", new Object[] { link_id });
@@ -425,5 +425,12 @@ public class FilerWorker {
 			ex.printStackTrace();
 			Main.logger.print(SeverityLevel.Error, "[ FILER ] ﾜｰｶｰはﾘﾝｸ<"+link_id+">の削除を試行しましたが、失敗しました。");
 		}
+	}
+
+	//DBの列型でInteger/Long等が変わるので、Number経由で読む（TINYINTのCOMPRESS等）
+	private static long long_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Number) return ((Number)object).longValue();
+		return Long.parseLong(String.valueOf(object));
 	}
 }

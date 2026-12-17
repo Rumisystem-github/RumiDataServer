@@ -124,7 +124,7 @@ public class Filer {
 			Map<String, SQLValue>[] select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;", new Object[] { bucket, name });
 			if (select.length == 0) throw new FileNotFoundException();
 
-			long link_id = select[0].get("ID").as_long();
+			long link_id = long_value(select[0].get("ID"));
 			sql.update_execute("UPDATE `DATA_LINK` SET `IS_DELETED` = 1 WHERE `ID` = ?;", new Object[] { link_id });
 
 			sql.commit();
@@ -133,5 +133,12 @@ public class Filer {
 		} finally {
 			sql.close();
 		}
+	}
+
+	//DBの列型でInteger/Long等が変わるので、Number経由で読む（TINYINTのCOMPRESS等）
+	private static long long_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Number) return ((Number)object).longValue();
+		return Long.parseLong(String.valueOf(object));
 	}
 }

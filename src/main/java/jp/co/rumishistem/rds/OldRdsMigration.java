@@ -67,10 +67,10 @@ public class OldRdsMigration {
 	 * @return 0=移行した、1=移行済みだった、2=実ファイルが無い
 	 */
 	private static int migrate_one(Map<String, SQLValue> row) throws Exception {
-		long old_id = row.get("ID").as_long();
+		long old_id = long_value(row.get("ID"));
 		String bucket = row.get("BUCKET").as_string();
 		String name = row.get("NAME").as_string();
-		long file_id = row.get("FILE").as_long();
+		long file_id = long_value(row.get("FILE"));
 
 		Main.logger.print(SeverityLevel.Informational, "[ MIGRATION ] バケット<" + bucket + "> 名<" + name + "> ファイルID<" + file_id + ">");
 
@@ -129,7 +129,7 @@ public class OldRdsMigration {
 	private static int link_state(String bucket, String name) throws Exception {
 		Map<String, SQLValue>[] select = SQL.new_auto_commit_connection().select_execute("SELECT `IS_DELETED` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;", new Object[] { bucket, name });
 		if (select.length == 0) return LINK_NONE;
-		if (select[0].get("IS_DELETED").as_boolean()) return LINK_DELETED;
+		if (long_value(select[0].get("IS_DELETED")) != 0) return LINK_DELETED;
 		return LINK_EXISTS;
 	}
 
@@ -151,5 +151,12 @@ public class OldRdsMigration {
 	 */
 	private static void delete_old(long old_id) throws Exception {
 		SQL.new_auto_commit_connection().update_execute("DELETE FROM `OldDataServer`.`DATA` WHERE `ID` = ? LIMIT 1;", new Object[] { old_id });
+	}
+
+	//DBの列型でInteger/Long等が変わるので、Number経由で読む（TINYINTのCOMPRESS等）
+	private static long long_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Number) return ((Number)object).longValue();
+		return Long.parseLong(String.valueOf(object));
 	}
 }
