@@ -218,7 +218,7 @@ public class FilerWorker {
 					new Object[] { file_id }
 				);
 				if (select.length == 0) return;
-				if (long_value(select[0].get("IS_COMPRESSED")) != 0) return;
+				if (bool_value(select[0].get("IS_COMPRESSED"))) return;
 				if (long_value(select[0].get("COMPRESS")) != CompressType.None.v) {
 					//実体は圧縮済み形式なのにフラグが立っていない行（移行前等）は揃える
 					sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
@@ -554,6 +554,19 @@ public class FilerWorker {
 	private static long long_value(SQLValue value) {
 		Object object = value.as_object();
 		if (object instanceof Number) return ((Number)object).longValue();
+		//BOOLEAN列はBooleanで返る（文字列化すると"true"/"false"になる）
+		if (object instanceof Boolean) {
+			if (((Boolean)object).booleanValue()) return 1;
+			return 0;
+		}
 		return Long.parseLong(String.valueOf(object));
+	}
+
+	//BOOLEAN列はBooleanで返ることがあるので、型に依存しない形で読む
+	private static boolean bool_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Boolean) return ((Boolean)object).booleanValue();
+		if (object instanceof Number) return ((Number)object).longValue() != 0;
+		return "1".equals(String.valueOf(object)) || "true".equalsIgnoreCase(String.valueOf(object));
 	}
 }

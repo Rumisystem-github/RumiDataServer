@@ -139,6 +139,11 @@ public class Filer {
 	private static long long_value(SQLValue value) {
 		Object object = value.as_object();
 		if (object instanceof Number) return ((Number)object).longValue();
+		//BOOLEAN列はBooleanで返る（文字列化すると"true"/"false"になる）
+		if (object instanceof Boolean) {
+			if (((Boolean)object).booleanValue()) return 1;
+			return 0;
+		}
 		return Long.parseLong(String.valueOf(object));
 	}
 }

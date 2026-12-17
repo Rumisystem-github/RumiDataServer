@@ -129,7 +129,7 @@ public class OldRdsMigration {
 	private static int link_state(String bucket, String name) throws Exception {
 		Map<String, SQLValue>[] select = SQL.new_auto_commit_connection().select_execute("SELECT `IS_DELETED` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;", new Object[] { bucket, name });
 		if (select.length == 0) return LINK_NONE;
-		if (long_value(select[0].get("IS_DELETED")) != 0) return LINK_DELETED;
+		if (bool_value(select[0].get("IS_DELETED"))) return LINK_DELETED;
 		return LINK_EXISTS;
 	}
 
@@ -157,6 +157,19 @@ public class OldRdsMigration {
 	private static long long_value(SQLValue value) {
 		Object object = value.as_object();
 		if (object instanceof Number) return ((Number)object).longValue();
+		//BOOLEAN列はBooleanで返る（文字列化すると"true"/"false"になる）
+		if (object instanceof Boolean) {
+			if (((Boolean)object).booleanValue()) return 1;
+			return 0;
+		}
 		return Long.parseLong(String.valueOf(object));
+	}
+
+	//BOOLEAN列はBooleanで返ることがあるので、型に依存しない形で読む
+	private static boolean bool_value(SQLValue value) {
+		Object object = value.as_object();
+		if (object instanceof Boolean) return ((Boolean)object).booleanValue();
+		if (object instanceof Number) return ((Number)object).longValue() != 0;
+		return "1".equals(String.valueOf(object)) || "true".equalsIgnoreCase(String.valueOf(object));
 	}
 }
