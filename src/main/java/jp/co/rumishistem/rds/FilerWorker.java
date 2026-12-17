@@ -239,29 +239,52 @@ public class FilerWorker {
 					return;
 				}
 
-				//AVIF変換の対象絞り込み。可逆・アニメーション・アルファ付きはそのままにする
+				//AVIF変換の対象絞り込み。WebPは中身で非可逆（Avif）と可逆（AvifLossless）に振り分ける。
+				//アニメーションと、非可逆でアルファ付きのWebPはそのままにする
 				String served_mimetype = mimetype;
 				int[] dimensions = null;
-				if (target_type == CompressType.Avif) {
-					boolean still_lossy;
-					if (mimetype != null && mimetype.toLowerCase(java.util.Locale.ROOT).startsWith("image/webp")) {
-						still_lossy = Compress.webp_is_lossy_still(plain_path);
-					} else {
-						still_lossy = Compress.heic_is_still(plain_path);
+				if (target_type == CompressType.Avif || target_type == CompressType.AvifLossless) {
+					String base_mimetype = "";
+					if (mimetype != null) base_mimetype = mimetype.split(";")[0].trim().toLowerCase(java.util.Locale.ROOT);
+					if (base_mimetype.equals("image/webp")) {
+						if (Compress.webp_is_lossless_still(plain_path)) {
+							target_type = CompressType.AvifLossless;
+						} else if (Compress.webp_is_lossy_still(plain_path)) {
+							target_type = CompressType.Avif;
+						} else {
+							sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+							sql.commit();
+							Main.logger.print(SeverityLevel.Informational, "[ FILER ] ファイル<" + file_id + ">はアニメーション・アルファ付き等のためAVIF変換しません");
+							return;
+						}
+					} else if (base_mimetype.equals("image/heic") || base_mimetype.equals("image/heif")) {
+						if (Compress.heic_is_still(plain_path) == false) {
+							sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+							sql.commit();
+							Main.logger.print(SeverityLevel.Informational, "[ FILER ] ファイル<" + file_id + ">はHEICシーケンスのためAVIF変換しません");
+							return;
+						}
+					} else if (base_mimetype.equals("image/png")) {
+						//16bit等は8bit RGBA比較で切り捨てを検出できないため対象外。APNGもここで弾く
+						int bit_depth = Compress.png_bit_depth(plain_path);
+						if (bit_depth < 1 || bit_depth > 8) {
+							sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+							sql.commit();
+							Main.logger.print(SeverityLevel.Informational, "[ FILER ] ファイル<" + file_id + ">はビット深度" + bit_depth + "（またはAPNG）のためAVIF可逆変換しません");
+							return;
+						}
 					}
-					if (still_lossy == false) {
-						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
-						sql.commit();
-						Main.logger.print(SeverityLevel.Informational, "[ FILER ] ファイル<" + file_id + ">は可逆・アニメーション・アルファ付き等のためAVIF変換しません");
-						return;
-					}
+					//振り分け後の実体パスを取り直す
+					cp_path = Compress.entity_path(file_id, target_type);
 					dimensions = Compress.image_dimensions(plain_path, mimetype);
 					if (dimensions != null && (long)dimensions[0] * dimensions[1] > Config.Compress.AvifMaxPixels) {
 						//上限を上げて再起動すれば拾われるよう、処理済みフラグは立てない
 						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">は画素数が上限を超えるのでAVIF変換をスキップします（" + dimensions[0] + "x" + dimensions[1] + "）");
 						return;
 					}
-					served_mimetype = Compress.avif_served_mimetype(mimetype);
+					if (target_type == CompressType.Avif) {
+						served_mimetype = Compress.avif_served_mimetype(mimetype);
+					}
 				}
 
 				//前回の残りがあれば消してから書く
@@ -272,6 +295,8 @@ public class FilerWorker {
 						compressed_size = Compress.encode_jpeg_xl(plain_path, cp_path);
 					} else if (target_type == CompressType.Avif) {
 						compressed_size = Compress.encode_avif(plain_path, cp_path, mimetype);
+					} else if (target_type == CompressType.AvifLossless) {
+						compressed_size = Compress.encode_avif_lossless(plain_path, cp_path);
 					} else {
 						compressed_size = Compress.compress_file(plain_path, cp_path);
 					}
@@ -284,7 +309,7 @@ public class FilerWorker {
 				} catch (Exception ex) {
 					//CMYK・12bit・壊れた画像等、変換できないものは素保存で処理済みにする
 					Files.deleteIfExists(cp_path);
-					if (target_type == CompressType.JpegXl || target_type == CompressType.Avif) {
+					if (target_type == CompressType.JpegXl || target_type == CompressType.Avif || target_type == CompressType.AvifLossless) {
 						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
 						sql.commit();
 						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">は" + target_type + "へ変換できないので素保存します: " + ex.getMessage());
@@ -343,6 +368,41 @@ public class FilerWorker {
 						}
 					} catch (Compress.ToolMissingException ex) {
 						//展開コマンドが無いと配信できないので圧縮自体を諦める。フラグは立てない
+						Files.deleteIfExists(cp_path);
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮をスキップします: " + ex.getMessage());
+						return;
+					} catch (Exception ex) {
+						Files.deleteIfExists(cp_path);
+						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+						sql.commit();
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の" + target_type + "検証に失敗したので素保存します: " + ex.getMessage());
+						return;
+					} finally {
+						if (verify_path != null) Files.deleteIfExists(verify_path);
+					}
+				} else if (target_type == CompressType.AvifLossless) {
+					//可逆であることの確認。元の形式へ戻し、元と戻したものを
+					//8bit RGBAへデコードしてハッシュとバイト数（寸法）が完全一致するか検証する。
+					//一致しなければ可逆でないので破棄して素保存にする
+					Path verify_path = null;
+					try {
+						verify_path = Compress.decode_avif_lossless_temp(cp_path, served_mimetype);
+						served_size = Files.size(verify_path);
+						if (dimensions != null) {
+							int[] served_dimensions = Compress.image_dimensions(verify_path, served_mimetype);
+							if (served_dimensions == null
+								|| served_dimensions[0] != dimensions[0]
+								|| served_dimensions[1] != dimensions[1]) {
+								throw new Exception("再エンコード結果の寸法が元と違います");
+							}
+						}
+						String[] original_pixel = Compress.pixel_hash(plain_path);
+						String[] served_pixel = Compress.pixel_hash(verify_path);
+						if (original_pixel[0].equals(served_pixel[0]) == false
+							|| original_pixel[1].equals(served_pixel[1]) == false) {
+							throw new Exception("ピクセルが元と完全一致しません（可逆でない）");
+						}
+					} catch (Compress.ToolMissingException ex) {
 						Files.deleteIfExists(cp_path);
 						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮をスキップします: " + ex.getMessage());
 						return;

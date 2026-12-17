@@ -872,7 +872,7 @@ public class S3Server {
 			}
 			//AVIF実体は配信形式（WebPまたはJPEG）へ再エンコードして返すので、
 			//申告（変換前のHEIC等）ではなくMIMETYPE列の配信形式を優先する
-			if (info.compress == CompressType.Avif
+			if ((info.compress == CompressType.Avif || info.compress == CompressType.AvifLossless)
 				&& select[0].get("MIMETYPE").is_null() == false
 				&& MimeType.is_unknown(select[0].get("MIMETYPE").as_string()) == false) {
 				info.mimetype = select[0].get("MIMETYPE").as_string();
@@ -913,6 +913,12 @@ public class S3Server {
 		} else if (info.compress == CompressType.Avif && head_only == false) {
 			//MIMETYPE列が配信形式（WebPまたはJPEG）を示す
 			temp_holder[0] = Compress.decode_avif_temp(info.path, info.mimetype);
+			served_path = temp_holder[0];
+			served_type = CompressType.None;
+			total = Files.size(served_path);
+		} else if (info.compress == CompressType.AvifLossless && head_only == false) {
+			//MIMETYPE列が元の形式（PNG・WebP・BMP）を示す
+			temp_holder[0] = Compress.decode_avif_lossless_temp(info.path, info.mimetype);
 			served_path = temp_holder[0];
 			served_type = CompressType.None;
 			total = Files.size(served_path);

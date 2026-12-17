@@ -185,6 +185,14 @@ public class Main {
 			new MigrationSQLSCript("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = TRUE WHERE `COMPRESS` != 0;")
 		);
 
+		//V11
+		SQLMigrationer.add(
+			//可逆画像のAVIF可逆圧縮（COMPRESS=4）を追加したため、以前「可逆だから対象外」として
+			//処理済みにしたWebP可逆等を遡及圧縮の対象へ戻す。アニメーション・アルファ付き非可逆は
+			//再試行1回で再び処理済みになる
+			new MigrationSQLSCript("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = FALSE WHERE `COMPRESS` = 0 AND `MIMETYPE` IN ('image/png', 'image/webp', 'image/bmp');")
+		);
+
 		try {
 			SQLMigrationer.migration("DATA");
 		} catch (Exception ex) {

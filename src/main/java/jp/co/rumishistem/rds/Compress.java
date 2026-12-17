@@ -15,8 +15,9 @@ import jp.co.rumishistem.rds.Type.CompressType;
 /**
  * 実体ファイルの圧縮まわり。
  * 圧縮対象はテキスト系MimeType（zstd）、JPEG（JPEG XLへの非可逆再エンコード）、
- * JPEG以外の非可逆画像（WebP非可逆・HEIC。AVIFへの非可逆再エンコード）。
- * 可逆画像（PNG/APNG/GIF/WebP可逆等）と既にAVIFのものはそのままにする。
+ * JPEG以外の非可逆画像（WebP非可逆・HEIC。AVIFへの非可逆再エンコード）、
+ * 可逆画像（PNG・WebP可逆・BMP。AVIF可逆モード）。
+ * アニメーション（APNG/GIF/WebPアニメ）と既にAVIFのものはそのままにする。
  * 実体の置き場所は、素が Data/<ID>、圧縮済みが Data/<ID>_CP で、
  * どちらを読むかはDATA_FILE.COMPRESS列で決まる（実体の形式）。
  * IS_COMPRESSED列は圧縮処理済みかどうか（小さくならず破棄した場合も含む）で、再試行防止用。
@@ -30,6 +31,15 @@ import jp.co.rumishistem.rds.Type.CompressType;
  * AVIFも同様に非可逆で元へは戻らない。配信は元の形式へ再エンコードして返すのが原則で、
  * WebPはWebPへ戻す。HEICは再エンコード手段が重く互換性も悪いため、配信はJPEGにし、
  * MIMETYPEもimage/jpegへ書き換える。SIZE列は配信形式のサイズ、HASH/ETagは元のまま。
+ *
+ * 可逆画像のAVIF可逆モード（libaomのCRF 0が可逆。-losslessだけでは効かないことを実測済み）は
+ * ピクセルが完全に戻る。ffmpegのlibaomはアルファ付きAVIF（補助画像）を作れないため、
+ * アルファは2つ目のグレースケールストリームに分けて入れ、配信時にalphamergeで戻す
+ * （実体は内部形式なので、標準のAVIFアルファでなくてもよい）。
+ * 確定前に「元」と「配信形式へ戻したもの」をRGBAへデコードしてハッシュ比較し、
+ * 完全一致しなければ破棄する。比較は8bit RGBAで行うため、16bit等の深いビット深度の
+ * PNGは対象外にする（切り捨てを可逆と誤認しないため）。
+ * SIZE列は配信形式のサイズ、MIMETYPEは元のまま、HASH/ETagは元のまま。
  */
 public class Compress {
 	//zstdの圧縮レベル。ワーカースレッドで非同期にやるので高めにする
@@ -93,12 +103,27 @@ public class Compress {
 	}
 
 	/**
-	 * 圧縮対象なら実体の形式を、対象外ならnullを返す
+	 * 可逆画像（AVIF可逆モードの対象）かどうか。
+	 * APNGはimage/apngで別判定になるのでここには入らない。
+	 * GIFはアニメーションの判定と配信時のパレット再生成でピクセル一致が保証しにくいため対象外。
+	 * WebPは可逆・非可逆が中身を見ないと分からないので、ここでは候補として返し、
+	 * compress_work側でwebp_is_lossless_stillで絞る（非可逆ならAvif側へ回る）。
+	 */
+	public static boolean is_lossless_avif_mimetype(String mimetype) {
+		String value = base_mimetype(mimetype);
+		return value.equals("image/png") || value.equals("image/bmp") || value.equals("image/webp");
+	}
+
+	/**
+	 * 圧縮対象なら実体の形式を、対象外ならnullを返す。
+	 * WebPは候補としてAvifを返し、実際に可逆AVIFへ回すかはcompress_work側で
+	 * 中身（可逆・非可逆）を見て決める。
 	 */
 	public static CompressType target_type(String mimetype) {
 		if (is_text_mimetype(mimetype)) return CompressType.Zstd;
 		if (is_jpeg_mimetype(mimetype)) return CompressType.JpegXl;
 		if (is_avif_mimetype(mimetype)) return CompressType.Avif;
+		if (is_lossless_avif_mimetype(mimetype)) return CompressType.AvifLossless;
 		return null;
 	}
 
@@ -122,6 +147,9 @@ public class Compress {
 		}
 		if (type == CompressType.Avif) {
 			throw new IOException("AVIF実体はdecode_avifで展開してください");
+		}
+		if (type == CompressType.AvifLossless) {
+			throw new IOException("AVIF可逆実体はdecode_avif_losslessで展開してください");
 		}
 		InputStream in = new FileInputStream(path.toFile());
 		if (type == CompressType.Zstd) {
@@ -231,6 +259,56 @@ public class Compress {
 	}
 
 	/**
+	 * WebPが可逆・静止画かどうか。VP8Lチャンクがあり、アニメーションでなければ可逆。
+	 * アルファ付きでもよい（アルファは別ストリームで可逆に運べるため）。
+	 */
+	public static boolean webp_is_lossless_still(Path path) throws IOException {
+		byte[] head = read_head(path, 1048576);
+		if (head.length < 20) return false;
+		if (ascii_equals(head, 0, "RIFF") == false || ascii_equals(head, 8, "WEBP") == false) return false;
+		boolean lossless = false;
+		int offset = 12;
+		while (offset + 8 <= head.length) {
+			String chunk = new String(head, offset, 4, java.nio.charset.StandardCharsets.US_ASCII);
+			long chunk_size = little_endian_u32(head, offset + 4);
+			if (chunk.equals("VP8L")) lossless = true;
+			if (chunk.equals("VP8 ")) return false;
+			if (chunk.equals("ANIM") || chunk.equals("ANMF")) return false;
+			if (chunk.equals("VP8X") && offset + 8 < head.length) {
+				int flags = head[offset + 8] & 0xFF;
+				//0x02=アニメーション
+				if ((flags & 0x02) != 0) return false;
+			}
+			long next = offset + 8 + chunk_size + (chunk_size % 2);
+			if (next <= offset || next > Integer.MAX_VALUE) break;
+			offset = (int)next;
+			if (lossless) break;
+		}
+		return lossless;
+	}
+
+	/**
+	 * PNGのビット深度。取れなければ-1。
+	 * 16bit等は8bit RGBA比較では切り捨てを検出できないため対象外にする。
+	 * APNG（acTLチャンクがIDATより前）も-1を返して対象外にする。
+	 */
+	public static int png_bit_depth(Path path) throws IOException {
+		byte[] head = read_head(path, 1048576);
+		if (head.length < 26) return -1;
+		int[] signature = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+		for (int i = 0; i < signature.length; i++) {
+			if ((head[i] & 0xFF) != signature[i]) return -1;
+		}
+		//IHDRは先頭チャンク。幅・高さの後にビット深度・カラータイプ
+		if (ascii_equals(head, 12, "IHDR") == false) return -1;
+		for (int i = 0; i + 4 <= head.length; i++) {
+			if (ascii_equals(head, i, "acTL")) return -1;
+			if (ascii_equals(head, i, "IDAT")) break;
+		}
+		return head[24] & 0xFF;
+	}
+
+	/**
 	 * HEICが静止画かどうか。シーケンス系ブランド（hevc/hevx/msf1/heis）は対象外。
 	 */
 	public static boolean heic_is_still(Path path) throws IOException {
@@ -251,8 +329,30 @@ public class Compress {
 		String value = base_mimetype(mimetype);
 		if (value.equals("image/webp")) return webp_dimensions(path);
 		if (value.equals("image/jpeg")) return jpeg_dimensions(path);
+		if (value.equals("image/png") || value.equals("image/apng")) return png_dimensions(path);
+		if (value.equals("image/bmp")) return bmp_dimensions(path);
 		if (value.equals("image/heic") || value.equals("image/heif") || value.equals("image/avif")) return ispe_dimensions(path);
 		return null;
+	}
+
+	private static int[] png_dimensions(Path path) throws IOException {
+		byte[] head = read_head(path, 32);
+		if (head.length < 24 || ascii_equals(head, 12, "IHDR") == false) return null;
+		long width = big_endian_u32(head, 16);
+		long height = big_endian_u32(head, 20);
+		if (width == 0 || height == 0 || width > 100000 || height > 100000) return null;
+		return new int[] { (int)width, (int)height };
+	}
+
+	private static int[] bmp_dimensions(Path path) throws IOException {
+		byte[] head = read_head(path, 32);
+		if (head.length < 26 || ascii_equals(head, 0, "BM") == false) return null;
+		//DIBヘッダー（BITMAPINFOHEADER以降）は幅・高さが32bitリトルエンディアン（高さは負もありうる）
+		int width = (int)little_endian_u32(head, 18);
+		int height = (int)little_endian_u32(head, 22);
+		if (height < 0) height = -height;
+		if (width <= 0 || height == 0 || width > 100000 || height > 100000) return null;
+		return new int[] { width, height };
 	}
 
 	private static int[] webp_dimensions(Path path) throws IOException {
@@ -442,6 +542,147 @@ public class Compress {
 			Files.deleteIfExists(dst);
 			throw ex;
 		}
+	}
+
+	/**
+	 * 可逆画像をAVIF可逆モードで圧縮してdstへ書く。書き終わったらfsyncする。
+	 * 圧縮後のサイズを返す。変換できない場合はIOException、
+	 * ffmpeg（またはlibaomエンコーダ）が無い場合はToolMissingException。
+	 * libaomの可逆はCRF 0（-losslessだけでは効かず非可逆になることを実測済み）。
+	 * アルファは2つ目のグレースケールストリームに分ける（ffmpegのlibaomは
+	 * アルファ付きAVIFを作れないため）。アルファが無い画像でも同じ形にし、
+	 * 配信側は常にalphamergeで戻す。
+	 */
+	public static long encode_avif_lossless(Path src, Path dst) throws IOException {
+		run_tool(new String[] {
+			Config.Compress.Ffmpeg,
+			"-v", "error",
+			"-y",
+			"-i", src.toString(),
+			"-filter_complex", "[0:v]format=rgba,split=2[color][alpha];[alpha]alphaextract[alpha]",
+			"-map", "[color]",
+			"-map", "[alpha]",
+			"-frames:v", "1",
+			"-map_metadata", "-1",
+			"-c:v", "libaom-av1",
+			"-crf", "0",
+			"-b:v", "0",
+			"-cpu-used", "6",
+			"-still-picture", "1",
+			"-f", "avif",
+			dst.toString()
+		});
+		fsync(dst);
+		return Files.size(dst);
+	}
+
+	/**
+	 * AVIF可逆実体を元の形式（PNG・WebP可逆・BMP）へ戻してdstへ書く。
+	 * 書き出したサイズを返す。ffmpegが無い場合はToolMissingException。
+	 */
+	public static long decode_avif_lossless(Path src, Path dst, String served_mimetype) throws IOException {
+		String value = base_mimetype(served_mimetype);
+		String[] codec;
+		if (value.equals("image/webp")) {
+			codec = new String[] { "-c:v", "libwebp", "-lossless", "1", "-f", "webp" };
+		} else if (value.equals("image/bmp")) {
+			codec = new String[] { "-c:v", "bmp", "-f", "image2" };
+		} else {
+			codec = new String[] { "-c:v", "png", "-f", "image2" };
+		}
+		String[] command = new String[13 + codec.length];
+		command[0] = Config.Compress.Ffmpeg;
+		command[1] = "-v";
+		command[2] = "error";
+		command[3] = "-y";
+		command[4] = "-i";
+		command[5] = src.toString();
+		command[6] = "-filter_complex";
+		command[7] = "[0:v:0][0:v:1]alphamerge";
+		command[8] = "-frames:v";
+		command[9] = "1";
+		command[10] = "-map_metadata";
+		command[11] = "-1";
+		System.arraycopy(codec, 0, command, 12, codec.length);
+		command[12 + codec.length] = dst.toString();
+		run_tool(command);
+		return Files.size(dst);
+	}
+
+	/**
+	 * AVIF可逆実体を元の形式の一時ファイルへ展開する。呼び出し側が消すこと。
+	 */
+	public static Path decode_avif_lossless_temp(Path src, String served_mimetype) throws IOException {
+		Files.createDirectories(Config.Dir.Tmp);
+		String suffix = ".png";
+		String value = base_mimetype(served_mimetype);
+		if (value.equals("image/webp")) suffix = ".webp";
+		if (value.equals("image/bmp")) suffix = ".bmp";
+		Path dst = Files.createTempFile(Config.Dir.Tmp, "avif_ll_", suffix);
+		try {
+			decode_avif_lossless(src, dst, served_mimetype);
+			return dst;
+		} catch (IOException ex) {
+			Files.deleteIfExists(dst);
+			throw ex;
+		}
+	}
+
+	/**
+	 * 画像を8bit RGBAへデコードしたバイト列のSHA-256（hex）とバイト数。
+	 * 可逆圧縮の検証用。「元」と「配信形式へ戻したもの」で一致すればピクセル完全一致。
+	 * バイト数は寸法（幅×高さ×4）の確認にもなる。
+	 * ffmpegが無い場合はToolMissingException、デコードできない場合はIOException。
+	 */
+	public static String[] pixel_hash(Path path) throws IOException {
+		String[] command = {
+			Config.Compress.Ffmpeg,
+			"-v", "error",
+			"-i", path.toString(),
+			"-frames:v", "1",
+			"-f", "rawvideo",
+			"-pix_fmt", "rgba",
+			"-"
+		};
+		Process process;
+		try {
+			process = new ProcessBuilder(command)
+				.redirectError(ProcessBuilder.Redirect.DISCARD)
+				.start();
+		} catch (IOException ex) {
+			throw new ToolMissingException("外部コマンドが実行できません: " + command[0] + " (" + ex.getMessage() + ")");
+		}
+		java.security.MessageDigest digest;
+		try {
+			digest = java.security.MessageDigest.getInstance("SHA-256");
+		} catch (java.security.NoSuchAlgorithmException ex) {
+			throw new IOException(ex);
+		}
+		long total = 0;
+		try (InputStream in = process.getInputStream()) {
+			byte[] buffer = new byte[65536];
+			int rl;
+			while ((rl = in.read(buffer)) != -1) {
+				digest.update(buffer, 0, rl);
+				total += rl;
+			}
+		}
+		boolean finished;
+		try {
+			finished = process.waitFor(TOOL_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS);
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			process.destroyForcibly();
+			throw new IOException("外部コマンドが中断されました: " + command[0]);
+		}
+		if (finished == false) {
+			process.destroyForcibly();
+			throw new IOException(command[0] + "が" + TOOL_TIMEOUT_SEC + "秒以内に終わらなかったので打ち切りました");
+		}
+		if (process.exitValue() != 0 || total == 0) {
+			throw new IOException("ピクセル取得に失敗しました: " + path);
+		}
+		return new String[] { java.util.HexFormat.of().formatHex(digest.digest()), String.valueOf(total) };
 	}
 
 	//外部コマンドの上限時間。AVIFエンコードは重いが、ワーカーを無期限に塞がない

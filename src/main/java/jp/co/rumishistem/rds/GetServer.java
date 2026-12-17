@@ -377,6 +377,12 @@ public class GetServer {
 			served_path = temp_holder[0];
 			served_type = CompressType.None;
 			total = Files.size(served_path);
+		} else if (info.compress == CompressType.AvifLossless) {
+			//MIMETYPE列が元の形式（PNG・WebP・BMP）を示す
+			temp_holder[0] = Compress.decode_avif_lossless_temp(info.path, info.mimetype);
+			served_path = temp_holder[0];
+			served_type = CompressType.None;
+			total = Files.size(served_path);
 		}
 
 		//Range
