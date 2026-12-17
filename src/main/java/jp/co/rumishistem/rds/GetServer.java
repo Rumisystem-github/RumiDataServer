@@ -373,8 +373,8 @@ public class GetServer {
 		if (info.content_encoding != null) exchange.getResponseHeaders().set("Content-Encoding", info.content_encoding);
 		exchange.getResponseHeaders().set("ETag", etag);
 		exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
-		exchange.getResponseHeaders().set("Last-Modified",
-			DateTimeFormatter.RFC_1123_DATE_TIME.withZone(ZoneOffset.UTC).format(last_modified(info.path)));
+		String last_modified_text = DateTimeFormatter.RFC_1123_DATE_TIME.withZone(ZoneOffset.UTC).format(last_modified(info.path));
+		exchange.getResponseHeaders().set("Last-Modified", last_modified_text);
 
 		//実体が圧縮確定等で消えていたら、ヘッダーを送る前にFileNotFoundExceptionで
 		//呼び出し側へ戻し、DBを読み直して再試行させる
@@ -390,8 +390,23 @@ public class GetServer {
 		}
 
 		if (head_only) {
-			exchange.getResponseHeaders().set("Content-Length", String.valueOf(total));
-			exchange.sendResponseHeaders(200, -1);
+			//HEADでもRangeがあれば206とContent-Rangeを返す（動画プレイヤーの探査対策。
+			//圧縮実体は展開せずSIZE列のサイズに対して計算する）
+			long[] head_range = parse_range(header_first(exchange, "range"), total);
+			if (head_range != null && head_range[0] < 0) {
+				exchange.getResponseHeaders().set("Content-Range", "bytes */" + total);
+				send_status_quiet(exchange, 416);
+				return;
+			}
+			long head_length = total;
+			int head_status = 200;
+			if (head_range != null) {
+				exchange.getResponseHeaders().set("Content-Range", "bytes " + head_range[0] + "-" + head_range[1] + "/" + total);
+				head_length = head_range[1] - head_range[0] + 1;
+				head_status = 206;
+			}
+			exchange.getResponseHeaders().set("Content-Length", String.valueOf(head_length));
+			exchange.sendResponseHeaders(head_status, -1);
 			return;
 		}
 
@@ -417,37 +432,27 @@ public class GetServer {
 			total = Files.size(served_path);
 		}
 
-		//Range
+		//Range。If-RangeがETag・Last-Modifiedのどちらとも合わなければ
+		//実体が変わったものとしてRangeを無視し全体を返す
 		long start = 0;
 		long end = total - 1;
 		boolean range = false;
-		String range_header = header_first(exchange, "range");
-		if (range_header != null && range_header.startsWith("bytes=") && head_only == false) {
-			String spec = range_header.substring("bytes=".length()).trim();
-			int dash = spec.indexOf('-');
-			if (dash >= 0) {
-				try {
-					String start_text = spec.substring(0, dash).trim();
-					String end_text = spec.substring(dash + 1).trim();
-					if (start_text.equals("")) {
-						long suffix = Long.parseLong(end_text);
-						start = Math.max(0, total - suffix);
-					} else {
-						start = Long.parseLong(start_text);
-						if (end_text.equals("") == false) end = Long.parseLong(end_text);
-					}
-					if (start > end || start >= total) {
-						exchange.getResponseHeaders().set("Content-Range", "bytes */" + total);
-						send_status_quiet(exchange, 416);
-						return;
-					}
-					if (end >= total) end = total - 1;
-					range = true;
-				} catch (NumberFormatException ex) {
-					range = false;
-					start = 0;
-					end = total - 1;
-				}
+		String if_range = header_first(exchange, "if-range");
+		boolean if_range_match = true;
+		if (if_range != null && if_range.equals(etag) == false && if_range.equals(last_modified_text) == false) {
+			if_range_match = false;
+		}
+		if (if_range_match) {
+			long[] range_result = parse_range(header_first(exchange, "range"), total);
+			if (range_result != null && range_result[0] < 0) {
+				exchange.getResponseHeaders().set("Content-Range", "bytes */" + total);
+				send_status_quiet(exchange, 416);
+				return;
+			}
+			if (range_result != null) {
+				start = range_result[0];
+				end = range_result[1];
+				range = true;
 			}
 		}
 		long length = 0;
@@ -495,6 +500,33 @@ public class GetServer {
 				release_slot(slot);
 			}
 		}
+	}
+
+	//Rangeヘッダーを開始・終了位置に直す。読めない形・複数範囲はnull（Range無視で全体配信）、
+	//範囲外は{-1, -1}（416用）を返す
+	private static long[] parse_range(String range_header, long total) {
+		if (range_header == null || range_header.startsWith("bytes=") == false) return null;
+		String spec = range_header.substring("bytes=".length()).trim();
+		int dash = spec.indexOf('-');
+		if (dash < 0) return null;
+		long start = 0;
+		long end = total - 1;
+		try {
+			String start_text = spec.substring(0, dash).trim();
+			String end_text = spec.substring(dash + 1).trim();
+			if (start_text.equals("")) {
+				long suffix = Long.parseLong(end_text);
+				start = Math.max(0, total - suffix);
+			} else {
+				start = Long.parseLong(start_text);
+				if (end_text.equals("") == false) end = Long.parseLong(end_text);
+			}
+		} catch (NumberFormatException ex) {
+			return null;
+		}
+		if (start > end || start >= total) return new long[] { -1, -1 };
+		if (end >= total) end = total - 1;
+		return new long[] { start, end };
 	}
 
 	private static Instant last_modified(Path path) {
