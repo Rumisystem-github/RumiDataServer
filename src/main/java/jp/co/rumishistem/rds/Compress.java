@@ -4,9 +4,16 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.github.luben.zstd.ZstdInputStream;
 import com.github.luben.zstd.ZstdOutputStream;
@@ -46,6 +53,19 @@ public class Compress {
 	public final static int ZSTD_LEVEL = 10;
 	//cjxlのeffort（1〜10）。ワーカースレッドで非同期にやるので既定より少し高め
 	public final static int JPEG_XL_EFFORT = 7;
+	//配信展開キャッシュの排他用ロック（キーで振り分ける縞ロック。同じ実体への
+	//同時アクセスで展開を1回に絞るためのもので、衝突しても少し待つだけ。
+	//掃除側はtryLockで、ヒット・展開処理中の実体を消さないためにも使う）
+	private final static ReentrantLock[] decode_lock_list = new ReentrantLock[64];
+	//配信展開キャッシュの定期掃除スレッドを起動済みかどうか
+	private final static AtomicBoolean decode_cache_sweeper_started = new AtomicBoolean(false);
+	static {
+		for (int i = 0; i < decode_lock_list.length; i++) decode_lock_list[i] = new ReentrantLock();
+	}
+
+	private static ReentrantLock decode_lock(String key) {
+		return decode_lock_list[Math.floorMod(key.hashCode(), decode_lock_list.length)];
+	}
 
 	//外部コマンドが無いことを示す例外。圧縮を諦めて素保存にし、処理済みフラグは立てない
 	//（コマンドを入れて再起動すれば遡及圧縮で拾われる）
@@ -156,6 +176,160 @@ public class Compress {
 			return new ZstdInputStream(in);
 		}
 		return in;
+	}
+
+	/**
+	 * JPEG XL・AVIF実体を配信形式へ展開したファイルを返す。展開は外部コマンドで重く、
+	 * 同じ実体へアクセスが集中するとローテーション制限の手前で展開が並列に走って
+	 * CPUとディスクを食い潰すため、結果をTmp/decode_cacheへ置いて使い回す。
+	 * 同じ実体への同時アクセスは縞ロックで直列化し、展開は1回だけにする。
+	 * 呼び出し側は返ったファイルを消さないこと（上限超過時に古い順で消えるほか、
+	 * 最終アクセスからTTL（既定24時間）を過ぎたものは定期掃除で消える。
+	 * 開く前に消えた場合はFileNotFoundExceptionになるので、呼び出し側の再試行で拾う）。
+	 * キーには実体のサイズと更新時刻、再エンコード品質を含める（実体の差し替えや
+	 * 品質設定の変更で古い展開結果を返さないため）。
+	 * 最終アクセス時刻はキャッシュ実体の更新時刻で持ち、ヒットのたびに更新する
+	 */
+	public static Path decode_cached(Path src, CompressType type, String served_mimetype) throws IOException {
+		String suffix = ".jpg";
+		String quality = String.valueOf(Config.Compress.JpegQuality);
+		if (type == CompressType.Avif && base_mimetype(served_mimetype).equals("image/webp")) {
+			suffix = ".webp";
+			quality = String.valueOf(Config.Compress.WebpQuality);
+		}
+		if (type == CompressType.AvifLossless) {
+			quality = "lossless";
+			suffix = ".png";
+			if (base_mimetype(served_mimetype).equals("image/webp")) suffix = ".webp";
+			if (base_mimetype(served_mimetype).equals("image/bmp")) suffix = ".bmp";
+		}
+		String key = src.getFileName() + "_" + type + "_" + quality + "_"
+			+ Files.size(src) + "_" + Files.getLastModifiedTime(src).toMillis() + suffix;
+		Path cache_dir = Config.Dir.Tmp.resolve("decode_cache");
+		Path cached = cache_dir.resolve(key);
+		start_decode_cache_sweeper();
+		ReentrantLock lock = decode_lock(key);
+		lock.lock();
+		try {
+			if (Files.exists(cached)) {
+				//最終アクセス時刻を更新する（TTL掃除と古い順の追い出しの基準）
+				try {
+					Files.setLastModifiedTime(cached, FileTime.fromMillis(System.currentTimeMillis()));
+				} catch (IOException ex) {
+					//時刻更新の失敗は配信を止める理由にならない
+				}
+				//掃除と競合して消えていたら下の展開へ回る
+				if (Files.exists(cached)) return cached;
+			}
+			Files.createDirectories(cache_dir);
+			Path temp = Files.createTempFile(cache_dir, "decode_", suffix);
+			try {
+				if (type == CompressType.JpegXl) {
+					decode_jpeg_xl(src, temp);
+				} else if (type == CompressType.Avif) {
+					decode_avif(src, temp, served_mimetype);
+				} else if (type == CompressType.AvifLossless) {
+					decode_avif_lossless(src, temp, served_mimetype);
+				} else {
+					throw new IOException("展開キャッシュの対象外の形式です: " + type);
+				}
+				try {
+					Files.move(temp, cached, StandardCopyOption.ATOMIC_MOVE);
+				} catch (AtomicMoveNotSupportedException ex) {
+					Files.move(temp, cached, StandardCopyOption.REPLACE_EXISTING);
+				}
+			} catch (IOException ex) {
+				Files.deleteIfExists(temp);
+				throw ex;
+			}
+			evict_decode_cache(cache_dir, cached);
+			return cached;
+		} finally {
+			lock.unlock();
+		}
+	}
+
+	//最終アクセスからTTL（既定24時間）を過ぎた展開キャッシュを定期的に消す。
+	//アクセスが無い期間も掃除できるよう、最初の配信展開時にデーモンスレッドを1本立て、
+	//起動直後にも1回掃除する（再起動前に溜まった期限切れを残さないため）
+	private static void start_decode_cache_sweeper() {
+		if (decode_cache_sweeper_started.compareAndSet(false, true) == false) return;
+		Thread thread = new Thread(new Runnable() {
+			@Override
+			public void run() {
+				while (true) {
+					evict_decode_cache(Config.Dir.Tmp.resolve("decode_cache"), null);
+					try {
+						Thread.sleep(3600_000L);
+					} catch (InterruptedException ex) {
+						return;
+					}
+				}
+			}
+		});
+		thread.setDaemon(true);
+		thread.setName("decode-cache-sweeper");
+		thread.start();
+	}
+
+	private static long last_modified(Path path) {
+		try {
+			return Files.getLastModifiedTime(path).toMillis();
+		} catch (IOException ex) {
+			return 0;
+		}
+	}
+
+	//展開キャッシュの掃除。最終アクセス（更新時刻）からTTL（既定24時間）を過ぎたものは
+	//容量に関わらず消し、さらに上限を超えていたら古い順に消して上限内へ戻す。
+	//keep（今入れたもの）は消さない。消去に失敗しても配信は止めない。
+	//配信中の実体は最終アクセスが新しいのでTTLでは消えず、仮に開いた後で消えても
+	//開いたまま読み続けられる。ヒット・展開処理中の実体は縞ロックが取れなければ飛ばし、
+	//次回掃除で拾う
+	private static void evict_decode_cache(Path cache_dir, Path keep) {
+		try {
+			if (Files.isDirectory(cache_dir) == false) return;
+			long max = (long)Config.Compress.DecodeCacheMaxMb * 1024 * 1024;
+			//TTLが0以下なら期限切れ削除はしない
+			long expire_before = Long.MIN_VALUE;
+			if (Config.Compress.DecodeCacheTtlHours > 0) {
+				expire_before = System.currentTimeMillis() - (long)Config.Compress.DecodeCacheTtlHours * 3600_000L;
+			}
+			ArrayList<Path> file_list = new ArrayList<>();
+			long total = 0;
+			try (java.util.stream.Stream<Path> stream = Files.list(cache_dir)) {
+				for (Path path : (Iterable<Path>)stream::iterator) {
+					if (Files.isRegularFile(path) == false) continue;
+					//展開途中のtmpは容量に数えない（名前がdecode_で始まる）。
+					//ただしTTLを過ぎたものはクラッシュ残骸として消す
+					if (path.getFileName().toString().startsWith("decode_")) {
+						if (last_modified(path) < expire_before) Files.deleteIfExists(path);
+						continue;
+					}
+					file_list.add(path);
+					total += Files.size(path);
+				}
+			}
+			file_list.sort(Comparator.comparingLong(Compress::last_modified));
+			for (Path path : file_list) {
+				boolean expired = last_modified(path) < expire_before;
+				//古い順なので、期限内で容量も収まっていれば以降も消すものはない
+				if (expired == false && total <= max) break;
+				if (path.equals(keep)) continue;
+				ReentrantLock lock = decode_lock(path.getFileName().toString());
+				if (lock.tryLock() == false) continue;
+				try {
+					//判定後にアクセスされて最終アクセス時刻が更新されていたら消さない
+					if (expired && last_modified(path) >= expire_before) continue;
+					long size = Files.size(path);
+					if (Files.deleteIfExists(path)) total -= size;
+				} finally {
+					lock.unlock();
+				}
+			}
+		} catch (IOException ex) {
+			//キャッシュの掃除失敗で配信を止めない
+		}
 	}
 
 	/**

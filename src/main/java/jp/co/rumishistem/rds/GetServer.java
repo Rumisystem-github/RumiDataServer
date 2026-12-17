@@ -348,15 +348,11 @@ public class GetServer {
 		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く。
 		//JPEG XL実体は非可逆で、配信時にJPEGへ再エンコードした一時ファイルから送る。
 		//その場合は実サイズを測り直す（djxlの版でサイズが変わっても壊れないように）
-		Path[] temp_holder = new Path[1];
-		try {
-			send_file_inner(exchange, info, head_only, temp_holder);
-		} finally {
-			if (temp_holder[0] != null) Files.deleteIfExists(temp_holder[0]);
-		}
+		//展開結果はキャッシュに残すので、ここでは消さない
+		send_file_inner(exchange, info, head_only);
 	}
 
-	private static void send_file_inner(HttpExchange exchange, LinkInfo info, boolean head_only, Path[] temp_holder) throws Exception {
+	private static void send_file_inner(HttpExchange exchange, LinkInfo info, boolean head_only) throws Exception {
 		long total = info.size;
 		if (total < 0) total = Files.size(info.path);
 		String etag = "\"" + info.etag + "\"";
@@ -410,24 +406,21 @@ public class GetServer {
 			return;
 		}
 
-		//JPEG XL・AVIF実体は配信形式へ再エンコードした一時ファイルから送る（304・HEADでは展開しない）
+		//JPEG XL・AVIF実体は配信形式へ展開したキャッシュから送る（304・HEADでは展開しない）
 		Path served_path = info.path;
 		CompressType served_type = info.compress;
 		if (info.compress == CompressType.JpegXl) {
-			temp_holder[0] = Compress.decode_jpeg_xl_temp(info.path);
-			served_path = temp_holder[0];
+			served_path = Compress.decode_cached(info.path, info.compress, info.mimetype);
 			served_type = CompressType.None;
 			total = Files.size(served_path);
 		} else if (info.compress == CompressType.Avif) {
 			//MIMETYPE列が配信形式（WebPまたはJPEG）を示す
-			temp_holder[0] = Compress.decode_avif_temp(info.path, info.mimetype);
-			served_path = temp_holder[0];
+			served_path = Compress.decode_cached(info.path, info.compress, info.mimetype);
 			served_type = CompressType.None;
 			total = Files.size(served_path);
 		} else if (info.compress == CompressType.AvifLossless) {
 			//MIMETYPE列が元の形式（PNG・WebP・BMP）を示す
-			temp_holder[0] = Compress.decode_avif_lossless_temp(info.path, info.mimetype);
-			served_path = temp_holder[0];
+			served_path = Compress.decode_cached(info.path, info.compress, info.mimetype);
 			served_type = CompressType.None;
 			total = Files.size(served_path);
 		}

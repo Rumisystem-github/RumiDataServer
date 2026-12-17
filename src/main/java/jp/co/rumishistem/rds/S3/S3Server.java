@@ -899,9 +899,9 @@ public class S3Server {
 		//実体が圧縮済み（_CP）へ切り替わって素が消えることがある。実体が無ければ
 		//DBを読み直して1回だけ再試行し、それでも無ければNoSuchKeyにする
 		for (int attempt = 0; attempt < 2; attempt++) {
-			Path[] temp_holder = new Path[1];
 			try {
-				get_object_inner(exchange, bucket, key, head_only, request_id, temp_holder);
+				//展開結果はキャッシュに残すので、ここでは消さない
+				get_object_inner(exchange, bucket, key, head_only, request_id);
 				return;
 			} catch (FileNotFoundException ex) {
 				//応答ヘッダーを送る前の実体消失だけがここに来る（get_object_inner側で保証）
@@ -909,13 +909,11 @@ public class S3Server {
 					Main.logger.print(SeverityLevel.Error, "[ S3 ] オブジェクトの実体がありません: " + ex.getMessage());
 					throw new S3Exception("NoSuchKey", 404, "実体ファイルがありません");
 				}
-			} finally {
-				if (temp_holder[0] != null) Files.deleteIfExists(temp_holder[0]);
 			}
 		}
 	}
 
-	private static void get_object_inner(HttpExchange exchange, String bucket, String key, boolean head_only, String request_id, Path[] temp_holder) throws Exception {
+	private static void get_object_inner(HttpExchange exchange, String bucket, String key, boolean head_only, String request_id) throws Exception {
 		LinkInfo info = find_object(bucket, key);
 		if (Files.exists(info.path) == false) {
 			//圧縮確定で実体が切り替わった可能性があるので、呼び出し側で読み直させる
@@ -927,20 +925,17 @@ public class S3Server {
 		CompressType served_type = info.compress;
 		long total = info.size;
 		if (info.compress == CompressType.JpegXl && head_only == false) {
-			temp_holder[0] = Compress.decode_jpeg_xl_temp(info.path);
-			served_path = temp_holder[0];
+			served_path = Compress.decode_cached(info.path, info.compress, info.mimetype);
 			served_type = CompressType.None;
 			total = Files.size(served_path);
 		} else if (info.compress == CompressType.Avif && head_only == false) {
 			//MIMETYPE列が配信形式（WebPまたはJPEG）を示す
-			temp_holder[0] = Compress.decode_avif_temp(info.path, info.mimetype);
-			served_path = temp_holder[0];
+			served_path = Compress.decode_cached(info.path, info.compress, info.mimetype);
 			served_type = CompressType.None;
 			total = Files.size(served_path);
 		} else if (info.compress == CompressType.AvifLossless && head_only == false) {
 			//MIMETYPE列が元の形式（PNG・WebP・BMP）を示す
-			temp_holder[0] = Compress.decode_avif_lossless_temp(info.path, info.mimetype);
-			served_path = temp_holder[0];
+			served_path = Compress.decode_cached(info.path, info.compress, info.mimetype);
 			served_type = CompressType.None;
 			total = Files.size(served_path);
 		}

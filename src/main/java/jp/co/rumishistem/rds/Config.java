@@ -64,6 +64,12 @@ public class Config {
 		//圧縮専用スレッド数。処理・削除キューとは別スレッドで回す（AVIF可逆は1枚数秒かかり、
 		//同じスレッドだとその間アップロード処理と削除が止まるため）。libaom自体も並列に使うので増やしすぎ注意
 		public static int Threads = 2;
+		//配信時にJPEG XL・AVIF実体を元の形式へ展開した結果を置くキャッシュの上限（MB）。
+		//展開は外部コマンドで重いため、同じ実体へのアクセスが集中しても1回で済ませる
+		public static int DecodeCacheMaxMb = 1024;
+		//配信展開キャッシュの保持時間（時間）。最終アクセスからこれを過ぎたものは
+		//定期掃除で消す（るみ指定2026-12-17、既定24時間＝1日）。0以下で期限切れ削除なし
+		public static int DecodeCacheTtlHours = 24;
 	}
 
 	public static class Redis {
@@ -145,6 +151,8 @@ public class Config {
 		if (config.get("COMPRESS.WEBP_QUALITY") != null) Compress.WebpQuality = (int)config.get("COMPRESS.WEBP_QUALITY");
 		if (config.get("COMPRESS.AVIF_MAX_PIXELS") != null) Compress.AvifMaxPixels = (int)config.get("COMPRESS.AVIF_MAX_PIXELS");
 		if (config.get("COMPRESS.THREADS") != null) Compress.Threads = (int)config.get("COMPRESS.THREADS");
+		if (config.get("COMPRESS.DECODE_CACHE_MAX_MB") != null) Compress.DecodeCacheMaxMb = (int)config.get("COMPRESS.DECODE_CACHE_MAX_MB");
+		if (config.get("COMPRESS.DECODE_CACHE_TTL_HOURS") != null) Compress.DecodeCacheTtlHours = (int)config.get("COMPRESS.DECODE_CACHE_TTL_HOURS");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");
