@@ -29,3 +29,9 @@ location / {
 ```
 
 `proxy_buffering off` を付けないとNGINXが応答を溜め込んでしまい、同一ファイル5クライアントずつのローテーション配信が効かなくなる。
+
+## テキストファイルの圧縮
+
+テキスト系MimeType（text/*、application/json、application/xml、image/svg+xml、+json/+xml）の実体は、FilerWorkerがzstd（レベル10）で圧縮する。圧縮済み実体は `Data/<ID>_CP` に置き、`DATA_FILE.COMPRESS` が 1（Zstd）になる。0 は無圧縮。圧縮後が元以上なら破棄して素保存のまま。配信（GetServer / S3 Get）は解凍して元の内容・サイズで返し、Rangeも解凍後に対して効く。ETagは元のBLAKE3のまま。
+
+zstdはzstd-jni（ネイティブライブラリ同梱）。Java 25では起動時にnative accessの警告が出るので、`--enable-native-access=ALL-UNNAMED` を付けて起動するのが望ましい。

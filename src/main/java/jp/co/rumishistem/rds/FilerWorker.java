@@ -16,6 +16,7 @@ import su.rumishistem.rumi_java_sql.*;
 public class FilerWorker {
 	private static LinkedBlockingQueue<Long> process_queue = new LinkedBlockingQueue<>();
 	private static LinkedBlockingQueue<Long> delete_queue = new LinkedBlockingQueue<>();
+	private static LinkedBlockingQueue<Long> compress_queue = new LinkedBlockingQueue<>();
 
 	/**
 	 * ファイラーのワーカーを起動します
@@ -41,6 +42,13 @@ public class FilerWorker {
 	}
 
 	/**
+	 * 圧縮キューを追加します（ファイルID）
+	 */
+	public static void add_compress_queue(long file_id) throws InterruptedException {
+		compress_queue.put(file_id);
+	}
+
+	/**
 	 * 初期化
 	 */
 	private static void init() {
@@ -62,6 +70,22 @@ public class FilerWorker {
 
 			//MimeType未判定（空文字）の既存ファイルを遡及判定する
 			backfill_mimetype(sql);
+
+			//圧縮途中で落ちた残骸を片付ける
+			cleanup_compress_orphan(sql);
+
+			//未圧縮のテキストファイルを圧縮キューへ集める（遡及圧縮）
+			Map<String, SQLValue>[] compress_select = sql.select_execute(
+				"SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `COMPRESS` = ?;",
+				new Object[] { CompressType.None.v }
+			);
+			for (Map<String, SQLValue> row : compress_select) {
+				String mimetype = null;
+				if (row.get("MIMETYPE").is_null() == false) mimetype = row.get("MIMETYPE").as_string();
+				if (Compress.is_text_mimetype(mimetype)) {
+					compress_queue.put(row.get("ID").as_long());
+				}
+			}
 
 			sql.close();
 		} catch (Exception ex) {
@@ -105,19 +129,147 @@ public class FilerWorker {
 	}
 
 	/**
+	 * 圧縮途中で落ちた残骸を片付ける。
+	 * COMPRESS=Noneなのに_CPが有る（列更新前に落ちた）→_CPを消す。
+	 * COMPRESS=Zstdなのに素が残っている（列更新後に落ちた）→素を消す。
+	 * 行が無い_CPも消す。
+	 */
+	private static void cleanup_compress_orphan(SQLC sql) throws Exception {
+		if (Files.exists(Config.Dir.Data) == false) return;
+		try (java.util.stream.Stream<Path> stream = Files.list(Config.Dir.Data)) {
+			for (Path path : (Iterable<Path>)stream::iterator) {
+				String name = path.getFileName().toString();
+				if (name.endsWith("_CP") == false) continue;
+				long file_id;
+				try {
+					file_id = Long.parseLong(name.substring(0, name.length() - 3));
+				} catch (NumberFormatException ex) {
+					continue;
+				}
+				Map<String, SQLValue>[] select = sql.select_execute(
+					"SELECT `COMPRESS` FROM `DATA_FILE` WHERE `ID` = ?;",
+					new Object[] { file_id }
+				);
+				if (select.length == 0 || select[0].get("COMPRESS").as_long() == CompressType.None.v) {
+					Files.deleteIfExists(path);
+				} else {
+					//圧縮済みが正なので素の残りを消す
+					Files.deleteIfExists(Config.Dir.Data.resolve(String.valueOf(file_id)));
+				}
+			}
+		}
+	}
+
+	/**
 	 * ワーカーのメインループ
 	 */
 	private static void work() {
 		try {
 			while (true) {
-				Long process_link_id = process_queue.poll(1, TimeUnit.SECONDS);
-				if (process_link_id != null) process_work(process_link_id);
+				boolean did_work = false;
 
-				Long delete_link_id = delete_queue.poll(1, TimeUnit.SECONDS);
-				if (delete_link_id != null) delete_work(delete_link_id);
+				Long process_link_id = process_queue.poll();
+				if (process_link_id != null) {
+					process_work(process_link_id);
+					did_work = true;
+				}
+
+				Long delete_link_id = delete_queue.poll();
+				if (delete_link_id != null) {
+					delete_work(delete_link_id);
+					did_work = true;
+				}
+
+				Long compress_file_id = compress_queue.poll();
+				if (compress_file_id != null) {
+					compress_work(compress_file_id);
+					did_work = true;
+				}
+
+				//何も無ければ1秒待つ（反応速度は不要）
+				if (did_work == false) {
+					Long link_id = process_queue.poll(1, TimeUnit.SECONDS);
+					if (link_id != null) process_work(link_id);
+				}
 			}
 		} catch (InterruptedException ex) {
 			return;
+		}
+	}
+
+	/**
+	 * テキストファイルのzstd圧縮。
+	 * _CPへ圧縮して書き、解凍ハッシュで検証し、COMPRESS列の更新をcommitしてから素を消す。
+	 * 圧縮後が元以上なら_CPを破棄して素保存のまま（COMPRESS=None）。
+	 * ※冪等性大事: どこで落ちても再実行で壊れない
+	 */
+	private static void compress_work(long file_id) {
+		try {
+			SQLC sql = SQL.new_connection();
+			try {
+				Map<String, SQLValue>[] select = sql.select_execute(
+					"SELECT `COMPRESS`, `MIMETYPE`, `SIZE`, `HASH` FROM `DATA_FILE` WHERE `ID` = ?;",
+					new Object[] { file_id }
+				);
+				if (select.length == 0) return;
+				if (select[0].get("COMPRESS").as_long() != CompressType.None.v) return;
+				String mimetype = null;
+				if (select[0].get("MIMETYPE").is_null() == false) mimetype = select[0].get("MIMETYPE").as_string();
+				if (Compress.is_text_mimetype(mimetype) == false) return;
+				long size = select[0].get("SIZE").as_long();
+				byte[] hash = select[0].get("HASH").as_byte();
+
+				Path plain_path = Compress.entity_path(file_id, CompressType.None);
+				Path cp_path = Compress.entity_path(file_id, CompressType.Zstd);
+				if (Files.exists(plain_path) == false) {
+					Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の実体が無いので圧縮をスキップします");
+					return;
+				}
+
+				//前回の残りがあれば消してから書く
+				Files.deleteIfExists(cp_path);
+				long compressed_size = Compress.compress_file(plain_path, cp_path);
+
+				//圧縮前のほうが小さければ圧縮は破棄する
+				if (compressed_size >= size) {
+					Files.deleteIfExists(cp_path);
+					return;
+				}
+
+				//解凍してハッシュが元と一致するか検証する
+				Blake3Digest digest = new Blake3Digest(256);
+				try (java.io.InputStream in = Compress.open_input(cp_path, CompressType.Zstd)) {
+					byte[] buffer = new byte[65536];
+					int rl;
+					while ((rl = in.read(buffer)) != -1) {
+						digest.update(buffer, 0, rl);
+					}
+				}
+				byte[] verify_hash = new byte[32];
+				digest.doFinal(verify_hash, 0);
+				if (java.util.Arrays.equals(hash, verify_hash) == false) {
+					Files.deleteIfExists(cp_path);
+					Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮検証に失敗したので破棄しました");
+					return;
+				}
+
+				//COMPRESS列を切り替えてcommitしてから素を消す。
+				//commit前に落ちれば_CPが残骸として起動時に消え、素が正のまま。
+				//commit後に落ちれば素が残骸として起動時に消え、_CPが正になる
+				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ? WHERE `ID` = ?;", new Object[] { CompressType.Zstd.v, file_id });
+				sql.commit();
+				Files.deleteIfExists(plain_path);
+
+				Main.logger.print(SeverityLevel.Ok, "[ FILER ] ファイル<" + file_id + ">をzstd圧縮しました（" + size + "→" + compressed_size + "バイト）");
+			} catch (Exception ex) {
+				sql.rollback();
+				throw ex;
+			} finally {
+				sql.close();
+			}
+		} catch (Exception ex) {
+			ex.printStackTrace();
+			Main.logger.print(SeverityLevel.Error, "[ FILER ] ﾜｰｶｰはﾌｧｲﾙ<" + file_id + ">の圧縮に失敗しました。");
 		}
 	}
 
@@ -175,10 +327,11 @@ public class FilerWorker {
 				Map<String, SQLValue>[] file_select = sql.select_execute("SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `HASH` = ?;", new Object[] { hash });
 				phase += 1;
 
+				long file_id;
 				//同じハッシュ値のファイルは有る？
 				if (file_select.length == 0) {
 					//無い
-					long file_id = SnowFlake.gen();
+					file_id = SnowFlake.gen();
 
 					//無いので新規にファイルを登録する(フェーズ5)
 					sql.update_execute("INSERT INTO `DATA_FILE` (`ID`, `COMPRESS`, `MIMETYPE`, `SIZE`, `HASH`) VALUES (?, ?, ?, ?, ?)", new Object[] {
@@ -197,7 +350,7 @@ public class FilerWorker {
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を処理し、ファイル<" + file_id + ">として新規登録しました");
 				} else {
 					//有る
-					long file_id = file_select[0].get("ID").as_long();
+					file_id = file_select[0].get("ID").as_long();
 
 					//既存ファイルのMimeTypeが未判定なら今回の判定で埋める
 					String existing_mimetype = null;
@@ -218,6 +371,9 @@ public class FilerWorker {
 				}
 
 				sql.commit();
+
+				//テキストなら圧縮キューへ（対象判定はcompress_work側）
+				compress_queue.put(file_id);
 			} catch (Exception ex) {
 				sql.rollback();
 				throw ex;
@@ -249,8 +405,9 @@ public class FilerWorker {
 					//参照しているファイルはないのでファイルも消す
 					sql.update_execute("DELETE FROM `DATA_FILE` WHERE `ID` = ? LIMIT 1;", new Object[] { file_id });
 
-					//データも物理削除
-					Files.delete(Config.Dir.Data.resolve(String.valueOf(file_id)));
+					//データも物理削除（素と圧縮済みの両方）
+					Files.deleteIfExists(Compress.entity_path(file_id, CompressType.None));
+					Files.deleteIfExists(Compress.entity_path(file_id, CompressType.Zstd));
 
 					Main.logger.print(SeverityLevel.Ok, "[ FILER ] リンク<" + link_id + ">を削除し、ファイル<"+file_id+">を物理削除しました");
 				} else {

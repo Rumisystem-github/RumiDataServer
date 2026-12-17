@@ -22,6 +22,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import jp.co.rumishistem.rds.S3.S3Auth;
+import jp.co.rumishistem.rds.Type.CompressType;
 import su.rumishistem.rumi_java_logger.SeverityLevel;
 import su.rumishistem.rumi_java_sql.SQL;
 import su.rumishistem.rumi_java_sql.SQLC;
@@ -42,6 +43,9 @@ public class GetServer {
 
 	private static class LinkInfo {
 		Path path;
+		CompressType compress = CompressType.None;
+		//解凍後のサイズ。未処理リンク（tmp）は-1で実ファイルサイズを使う
+		long size = -1;
 		String mimetype;
 		String cache_control;
 		String content_disposition;
@@ -272,7 +276,7 @@ public class GetServer {
 		try {
 			Map<String, SQLValue>[] select = sql.select_execute(
 				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, "
-				+ "f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, l.`CONTENT_TYPE` AS CONTENT_TYPE, l.`CACHE_CONTROL` AS CACHE_CONTROL, l.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, l.`CONTENT_ENCODING` AS CONTENT_ENCODING "
+				+ "f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, f.`SIZE` AS SIZE, l.`CONTENT_TYPE` AS CONTENT_TYPE, l.`CACHE_CONTROL` AS CACHE_CONTROL, l.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, l.`CONTENT_ENCODING` AS CONTENT_ENCODING "
 				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
 				+ "WHERE l.`BUCKET` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0 AND l.`IS_PUBLIC` = 1;",
 				new Object[] { bucket, name }
@@ -290,7 +294,9 @@ public class GetServer {
 			if (row.get("CONTENT_ENCODING").is_null() == false) info.content_encoding = row.get("CONTENT_ENCODING").as_string();
 
 			if (row.get("FILE_ID").is_null() == false && bool_value(row.get("PROCESSED"))) {
-				info.path = Config.Dir.Data.resolve(String.valueOf(long_value(row.get("FILE_ID"))));
+				if (row.get("COMPRESS").is_null() == false) info.compress = CompressType.from_value((int)long_value(row.get("COMPRESS")));
+				info.path = Compress.entity_path(long_value(row.get("FILE_ID")), info.compress);
+				if (row.get("SIZE").is_null() == false) info.size = long_value(row.get("SIZE"));
 				if (row.get("HASH").is_null() == false) info.etag = S3Auth.hex(row.get("HASH").as_byte());
 			} else {
 				//未処理リンクはtmp実体をそのまま配信する（アップロード直後のバースト対策）
@@ -313,7 +319,9 @@ public class GetServer {
 	}
 
 	private static void send_file(HttpExchange exchange, LinkInfo info, boolean head_only) throws Exception {
-		long total = Files.size(info.path);
+		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く
+		long total = info.size;
+		if (total < 0) total = Files.size(info.path);
 		String etag = "\"" + info.etag + "\"";
 
 		//キャッシュ: 保存済みCache-Controlがあれば尊重し、無ければ長期immutable
@@ -394,7 +402,7 @@ public class GetServer {
 			int status = 200;
 			if (range) status = 206;
 			exchange.sendResponseHeaders(status, length);
-			try (InputStream in = Files.newInputStream(info.path); OutputStream out = exchange.getResponseBody()) {
+			try (InputStream in = Compress.open_input(info.path, info.compress); OutputStream out = exchange.getResponseBody()) {
 				in.skipNBytes(start);
 				byte[] buffer = new byte[Config.Get.BlockSize];
 				long remain = length;

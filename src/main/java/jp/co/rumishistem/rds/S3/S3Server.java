@@ -26,6 +26,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import jp.co.rumishistem.libjrumiserver.SnowFlake;
+import jp.co.rumishistem.rds.Compress;
 import jp.co.rumishistem.rds.Config;
 import jp.co.rumishistem.rds.FilerWorker;
 import jp.co.rumishistem.rds.Main;
@@ -83,6 +84,7 @@ public class S3Server {
 		String content_encoding;
 		String etag;
 		Path path;
+		CompressType compress = CompressType.None;
 	}
 
 	public static void start() {
@@ -407,7 +409,7 @@ public class S3Server {
 			}
 			String like = escape_like(prefix) + "%";
 			Map<String, SQLValue>[] select = sql.select_execute(
-				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, l.`NAME` AS NAME, f.`SIZE` AS SIZE, f.`HASH` AS HASH "
+				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, l.`NAME` AS NAME, f.`SIZE` AS SIZE, f.`HASH` AS HASH, f.`COMPRESS` AS COMPRESS "
 				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
 				+ "WHERE l.`BUCKET` = ? AND l.`IS_DELETED` = 0 AND l.`NAME` LIKE ? ESCAPE '\\\\' ORDER BY l.`NAME` ASC;",
 				new Object[] { bucket, like }
@@ -643,6 +645,9 @@ public class S3Server {
 				}
 				sql.commit();
 
+				//テキストならFilerWorkerの圧縮キューへ（対象判定はワーカー側）
+				FilerWorker.add_compress_queue(file_id);
+
 				//上書きで参照が無くなった旧実体の後始末
 				if (old_file_id != null && old_file_id.longValue() != file_id) {
 					cleanup_file(sql, old_file_id.longValue());
@@ -837,7 +842,8 @@ public class S3Server {
 			if (select.length == 0) {
 				sql.update_execute("DELETE FROM `DATA_FILE` WHERE `ID` = ? LIMIT 1;", new Object[] { file_id });
 				sql.commit();
-				Files.deleteIfExists(Config.Dir.Data.resolve(String.valueOf(file_id)));
+				Files.deleteIfExists(Compress.entity_path(file_id, CompressType.None));
+				Files.deleteIfExists(Compress.entity_path(file_id, CompressType.Zstd));
 			}
 		} catch (Exception ex) {
 			ex.printStackTrace();
@@ -852,7 +858,7 @@ public class S3Server {
 			}
 			Map<String, SQLValue>[] select = sql.select_execute(
 				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, l.`NAME` AS NAME, "
-				+ "f.`SIZE` AS SIZE, f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, l.`CONTENT_TYPE` AS CONTENT_TYPE, l.`CACHE_CONTROL` AS CACHE_CONTROL, l.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, l.`CONTENT_ENCODING` AS CONTENT_ENCODING "
+				+ "f.`SIZE` AS SIZE, f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, l.`CONTENT_TYPE` AS CONTENT_TYPE, l.`CACHE_CONTROL` AS CACHE_CONTROL, l.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, l.`CONTENT_ENCODING` AS CONTENT_ENCODING "
 				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
 				+ "WHERE l.`BUCKET` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
 				new Object[] { bucket, key }
@@ -883,7 +889,8 @@ public class S3Server {
 		if (Files.exists(info.path) == false) {
 			throw new S3Exception("NoSuchKey", 404, "実体ファイルがありません");
 		}
-		long total = Files.size(info.path);
+		//圧縮済みは解凍後のサイズ（SIZE列）で返す。Rangeも解凍後に対して効く
+		long total = info.size;
 		long start = 0;
 		long end = total - 1;
 		boolean range = false;
@@ -939,7 +946,7 @@ public class S3Server {
 		int status = 200;
 		if (range) status = 206;
 		exchange.sendResponseHeaders(status, length);
-		try (InputStream in = Files.newInputStream(info.path); OutputStream out = exchange.getResponseBody()) {
+		try (InputStream in = Compress.open_input(info.path, info.compress); OutputStream out = exchange.getResponseBody()) {
 			in.skipNBytes(start);
 			byte[] buffer = new byte[65536];
 			long remain = length;
@@ -1012,7 +1019,8 @@ public class S3Server {
 		info.mimetype = "application/octet-stream";
 		if (row.get("FILE_ID").is_null() == false && info.processed) {
 			info.file_id = long_value(row.get("FILE_ID"));
-			info.path = Config.Dir.Data.resolve(String.valueOf(info.file_id));
+			if (row.get("COMPRESS").is_null() == false) info.compress = CompressType.from_value((int)long_value(row.get("COMPRESS")));
+			info.path = Compress.entity_path(info.file_id, info.compress);
 			if (row.get("SIZE").is_null() == false) info.size = long_value(row.get("SIZE"));
 			if (row.get("HASH").is_null() == false) info.etag = S3Auth.hex(row.get("HASH").as_byte());
 		} else {
