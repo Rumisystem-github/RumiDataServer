@@ -861,11 +861,12 @@ public class S3Server {
 				throw new S3Exception("NoSuchKey", 404, "キーが存在しません");
 			}
 			LinkInfo info = row_to_info(select[0]);
-			//unknown・空文字はContent-Typeとして出さない。リンク側の申告があればそちら優先
+			//S3はクライアント申告のメタデータを返すのが本来の形なので、申告を優先する。
+			//unknown・空文字はContent-Typeとして出さない。申告が無ければ判定済みMIMETYPE、それも無ければoctet-stream
 			if (select[0].get("MIMETYPE").is_null() == false && MimeType.is_unknown(select[0].get("MIMETYPE").as_string()) == false) {
 				info.mimetype = select[0].get("MIMETYPE").as_string();
 			}
-			if (select[0].get("CONTENT_TYPE").is_null() == false && select[0].get("CONTENT_TYPE").as_string().trim().equals("") == false) {
+			if (select[0].get("CONTENT_TYPE").is_null() == false && MimeType.is_unknown(select[0].get("CONTENT_TYPE").as_string()) == false) {
 				info.mimetype = select[0].get("CONTENT_TYPE").as_string();
 			}
 			if (select[0].get("CACHE_CONTROL").is_null() == false) info.cache_control = select[0].get("CACHE_CONTROL").as_string();
