@@ -74,7 +74,7 @@ public class FilerWorker {
 			//圧縮途中で落ちた残骸を片付ける
 			cleanup_compress_orphan(sql);
 
-			//圧縮未処理のテキスト・JPEGファイルを圧縮キューへ集める（遡及圧縮）。
+			//圧縮未処理のテキスト・JPEG・WebP/HEICファイルを圧縮キューへ集める（遡及圧縮）。
 			//IS_COMPRESSEDは小さくならず破棄した場合も立つので、再試行はしない
 			Map<String, SQLValue>[] compress_select = sql.select_execute(
 				"SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `IS_COMPRESSED` = 0 AND `COMPRESS` = ?;",
@@ -199,12 +199,14 @@ public class FilerWorker {
 	}
 
 	/**
-	 * テキストファイルのzstd圧縮と、JPEGのJPEG XL（非可逆）再エンコード。
+	 * テキストファイルのzstd圧縮、JPEGのJPEG XL（非可逆）再エンコード、
+	 * WebP（非可逆）・HEICのAVIF（非可逆）再エンコード。
 	 * _CPへ圧縮して書き、検証し、COMPRESS列の更新をcommitしてから素を消す。
 	 * 圧縮後が元以上なら_CPを破棄して素保存のまま（COMPRESS=None）。
 	 * COMPRESS列は実体の形式、IS_COMPRESSEDは圧縮処理済み（破棄した場合も含む）を示す。
-	 * JPEG XLは非可逆で元JPEGへ戻らないため、検証はJPEGへ再エンコードできることと
-	 * そのサイズの計測まで。SIZE列は配信JPEGのサイズに更新し、HASHは元のまま残す。
+	 * JPEG XL・AVIFは非可逆で元へ戻らないため、検証は配信形式へ再エンコードできること、
+	 * 寸法が変わっていないこと、そのサイズの計測まで。
+	 * SIZE列は配信形式のサイズに更新し、HASHは元のまま残す。
 	 * ※冪等性大事: どこで落ちても再実行で壊れない
 	 */
 	private static void compress_work(long file_id) {
@@ -237,28 +239,55 @@ public class FilerWorker {
 					return;
 				}
 
+				//AVIF変換の対象絞り込み。可逆・アニメーション・アルファ付きはそのままにする
+				String served_mimetype = mimetype;
+				int[] dimensions = null;
+				if (target_type == CompressType.Avif) {
+					boolean still_lossy;
+					if (mimetype != null && mimetype.toLowerCase(java.util.Locale.ROOT).startsWith("image/webp")) {
+						still_lossy = Compress.webp_is_lossy_still(plain_path);
+					} else {
+						still_lossy = Compress.heic_is_still(plain_path);
+					}
+					if (still_lossy == false) {
+						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+						sql.commit();
+						Main.logger.print(SeverityLevel.Informational, "[ FILER ] ファイル<" + file_id + ">は可逆・アニメーション・アルファ付き等のためAVIF変換しません");
+						return;
+					}
+					dimensions = Compress.image_dimensions(plain_path, mimetype);
+					if (dimensions != null && (long)dimensions[0] * dimensions[1] > Config.Compress.AvifMaxPixels) {
+						//上限を上げて再起動すれば拾われるよう、処理済みフラグは立てない
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">は画素数が上限を超えるのでAVIF変換をスキップします（" + dimensions[0] + "x" + dimensions[1] + "）");
+						return;
+					}
+					served_mimetype = Compress.avif_served_mimetype(mimetype);
+				}
+
 				//前回の残りがあれば消してから書く
 				Files.deleteIfExists(cp_path);
 				long compressed_size;
 				try {
 					if (target_type == CompressType.JpegXl) {
 						compressed_size = Compress.encode_jpeg_xl(plain_path, cp_path);
+					} else if (target_type == CompressType.Avif) {
+						compressed_size = Compress.encode_avif(plain_path, cp_path, mimetype);
 					} else {
 						compressed_size = Compress.compress_file(plain_path, cp_path);
 					}
 				} catch (Compress.ToolMissingException ex) {
-					//cjxlが無い環境では素保存のまま。処理済みフラグは立てず、
+					//cjxl・ffmpegが無い環境では素保存のまま。処理済みフラグは立てず、
 					//コマンドを入れて再起動すれば遡及圧縮で拾われる
 					Files.deleteIfExists(cp_path);
 					Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮をスキップします: " + ex.getMessage());
 					return;
 				} catch (Exception ex) {
-					//CMYK・12bit・壊れたJPEG等、変換できないものは素保存で処理済みにする
+					//CMYK・12bit・壊れた画像等、変換できないものは素保存で処理済みにする
 					Files.deleteIfExists(cp_path);
-					if (target_type == CompressType.JpegXl) {
+					if (target_type == CompressType.JpegXl || target_type == CompressType.Avif) {
 						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
 						sql.commit();
-						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">はJPEG XLへ変換できないので素保存します: " + ex.getMessage());
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">は" + target_type + "へ変換できないので素保存します: " + ex.getMessage());
 						return;
 					}
 					throw ex;
@@ -274,21 +303,46 @@ public class FilerWorker {
 				}
 
 				long served_size = size;
-				if (target_type == CompressType.JpegXl) {
-					//非可逆なのでハッシュは一致しない。JPEGへ再エンコードできることと、
-					//配信JPEGのサイズ（SIZE列へ入れる）を検証する
+				if (target_type == CompressType.JpegXl || target_type == CompressType.Avif) {
+					//非可逆なのでハッシュは一致しない。配信形式へ再エンコードできること、
+					//寸法が変わっていないこと、配信形式のサイズ（SIZE列へ入れる）を検証する
 					Path verify_path = null;
 					try {
-						verify_path = Compress.decode_jpeg_xl_temp(cp_path);
+						if (target_type == CompressType.JpegXl) {
+							verify_path = Compress.decode_jpeg_xl_temp(cp_path);
+						} else {
+							verify_path = Compress.decode_avif_temp(cp_path, served_mimetype);
+						}
 						served_size = Files.size(verify_path);
-						byte[] magic = new byte[2];
+						//配信形式のマジックバイト確認
+						byte[] magic = new byte[12];
+						int magic_length;
 						try (FileInputStream fis = new FileInputStream(verify_path.toFile())) {
-							if (fis.read(magic) != 2 || magic[0] != (byte)0xFF || magic[1] != (byte)0xD8) {
+							magic_length = fis.read(magic);
+						}
+						if (served_mimetype.equals("image/webp")) {
+							if (magic_length < 12
+								|| new String(magic, 0, 4, java.nio.charset.StandardCharsets.US_ASCII).equals("RIFF") == false
+								|| new String(magic, 8, 4, java.nio.charset.StandardCharsets.US_ASCII).equals("WEBP") == false) {
+								throw new Exception("再エンコード結果がWebPではありません");
+							}
+						} else {
+							if (magic_length < 2 || magic[0] != (byte)0xFF || magic[1] != (byte)0xD8) {
 								throw new Exception("再エンコード結果がJPEGではありません");
 							}
 						}
+						//寸法が変わっていたら壊れている（HEICグリッドのタイルだけ拾った等）ので捨てる。
+						//回転メタデータで縦横が入れ替わる場合もここで弾かれて素保存になる
+						if (dimensions != null) {
+							int[] served_dimensions = Compress.image_dimensions(verify_path, served_mimetype);
+							if (served_dimensions == null
+								|| served_dimensions[0] != dimensions[0]
+								|| served_dimensions[1] != dimensions[1]) {
+								throw new Exception("再エンコード結果の寸法が元と違います");
+							}
+						}
 					} catch (Compress.ToolMissingException ex) {
-						//djxlが無いと配信できないので圧縮自体を諦める。フラグは立てない
+						//展開コマンドが無いと配信できないので圧縮自体を諦める。フラグは立てない
 						Files.deleteIfExists(cp_path);
 						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮をスキップします: " + ex.getMessage());
 						return;
@@ -296,7 +350,7 @@ public class FilerWorker {
 						Files.deleteIfExists(cp_path);
 						sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
 						sql.commit();
-						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">のJPEG XL検証に失敗したので素保存します: " + ex.getMessage());
+						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の" + target_type + "検証に失敗したので素保存します: " + ex.getMessage());
 						return;
 					} finally {
 						if (verify_path != null) Files.deleteIfExists(verify_path);
@@ -323,8 +377,9 @@ public class FilerWorker {
 				//COMPRESS列を切り替えてcommitしてから素を消す。
 				//commit前に落ちれば_CPが残骸として起動時に消え、素が正のまま。
 				//commit後に落ちれば素が残骸として起動時に消え、_CPが正になる。
-				//JPEG XLはSIZE列を配信JPEGのサイズへ更新する（HASHは元のまま）
-				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ?, `IS_COMPRESSED` = 1, `SIZE` = ? WHERE `ID` = ?;", new Object[] { target_type.v, served_size, file_id });
+				//非可逆画像はSIZE列を配信形式のサイズへ、MIMETYPEを配信形式へ更新する
+				//（HEIC→JPEG配信の場合に変わる。HASHは元のまま）
+				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ?, `IS_COMPRESSED` = 1, `SIZE` = ?, `MIMETYPE` = ? WHERE `ID` = ?;", new Object[] { target_type.v, served_size, served_mimetype, file_id });
 				sql.commit();
 				Files.deleteIfExists(plain_path);
 

@@ -52,6 +52,15 @@ public class Config {
 		public static String JpegXlDistance = "2.0";
 		//配信時にJPEGへ再エンコードする際の品質
 		public static int JpegQuality = 85;
+		//WebP・HEIC→AVIF変換と配信時の再エンコードに使う外部コマンド（ffmpeg、libaom・libwebp入り）
+		public static String Ffmpeg = "ffmpeg";
+		//libaom-av1のCRF（0〜63、大きいほど小さい）
+		public static int AvifCrf = 32;
+		//配信時にWebPへ再エンコードする際の品質
+		public static int WebpQuality = 85;
+		//これより画素数が多い画像はAVIF変換しない（エンコードが重くワーカーを塞ぐため）。
+		//上限を上げて再起動すれば遡及圧縮で拾われるよう、処理済みフラグは立てない
+		public static int AvifMaxPixels = 50000000;
 	}
 
 	public static class Redis {
@@ -128,6 +137,10 @@ public class Config {
 		if (config.get("COMPRESS.DJXL") != null) Compress.Djxl = (String)config.get("COMPRESS.DJXL");
 		if (config.get("COMPRESS.JPEG_XL_DISTANCE") != null) Compress.JpegXlDistance = (String)config.get("COMPRESS.JPEG_XL_DISTANCE");
 		if (config.get("COMPRESS.JPEG_QUALITY") != null) Compress.JpegQuality = (int)config.get("COMPRESS.JPEG_QUALITY");
+		if (config.get("COMPRESS.FFMPEG") != null) Compress.Ffmpeg = (String)config.get("COMPRESS.FFMPEG");
+		if (config.get("COMPRESS.AVIF_CRF") != null) Compress.AvifCrf = (int)config.get("COMPRESS.AVIF_CRF");
+		if (config.get("COMPRESS.WEBP_QUALITY") != null) Compress.WebpQuality = (int)config.get("COMPRESS.WEBP_QUALITY");
+		if (config.get("COMPRESS.AVIF_MAX_PIXELS") != null) Compress.AvifMaxPixels = (int)config.get("COMPRESS.AVIF_MAX_PIXELS");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");

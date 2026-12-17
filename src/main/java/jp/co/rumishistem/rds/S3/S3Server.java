@@ -870,6 +870,13 @@ public class S3Server {
 			if (select[0].get("CONTENT_TYPE").is_null() == false && MimeType.is_unknown(select[0].get("CONTENT_TYPE").as_string()) == false) {
 				info.mimetype = select[0].get("CONTENT_TYPE").as_string();
 			}
+			//AVIF実体は配信形式（WebPまたはJPEG）へ再エンコードして返すので、
+			//申告（変換前のHEIC等）ではなくMIMETYPE列の配信形式を優先する
+			if (info.compress == CompressType.Avif
+				&& select[0].get("MIMETYPE").is_null() == false
+				&& MimeType.is_unknown(select[0].get("MIMETYPE").as_string()) == false) {
+				info.mimetype = select[0].get("MIMETYPE").as_string();
+			}
 			if (select[0].get("CACHE_CONTROL").is_null() == false) info.cache_control = select[0].get("CACHE_CONTROL").as_string();
 			if (select[0].get("CONTENT_DISPOSITION").is_null() == false) info.content_disposition = select[0].get("CONTENT_DISPOSITION").as_string();
 			if (select[0].get("CONTENT_ENCODING").is_null() == false) info.content_encoding = select[0].get("CONTENT_ENCODING").as_string();
@@ -900,6 +907,12 @@ public class S3Server {
 		long total = info.size;
 		if (info.compress == CompressType.JpegXl && head_only == false) {
 			temp_holder[0] = Compress.decode_jpeg_xl_temp(info.path);
+			served_path = temp_holder[0];
+			served_type = CompressType.None;
+			total = Files.size(served_path);
+		} else if (info.compress == CompressType.Avif && head_only == false) {
+			//MIMETYPE列が配信形式（WebPまたはJPEG）を示す
+			temp_holder[0] = Compress.decode_avif_temp(info.path, info.mimetype);
 			served_path = temp_holder[0];
 			served_type = CompressType.None;
 			total = Files.size(served_path);

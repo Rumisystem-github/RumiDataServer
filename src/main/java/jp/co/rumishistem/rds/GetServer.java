@@ -363,11 +363,17 @@ public class GetServer {
 			return;
 		}
 
-		//JPEG XL実体はJPEGへ再エンコードした一時ファイルから送る（304・HEADでは展開しない）
+		//JPEG XL・AVIF実体は配信形式へ再エンコードした一時ファイルから送る（304・HEADでは展開しない）
 		Path served_path = info.path;
 		CompressType served_type = info.compress;
 		if (info.compress == CompressType.JpegXl) {
 			temp_holder[0] = Compress.decode_jpeg_xl_temp(info.path);
+			served_path = temp_holder[0];
+			served_type = CompressType.None;
+			total = Files.size(served_path);
+		} else if (info.compress == CompressType.Avif) {
+			//MIMETYPE列が配信形式（WebPまたはJPEG）を示す
+			temp_holder[0] = Compress.decode_avif_temp(info.path, info.mimetype);
 			served_path = temp_holder[0];
 			served_type = CompressType.None;
 			total = Files.size(served_path);

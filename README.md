@@ -57,3 +57,28 @@ JPEG_QUALITY=85
 - `CJXL` / `DJXL`: コマンドのパス。既定はPATHから探す
 - `JPEG_XL_DISTANCE`: cjxlのdistance（JND単位、0が無劣化、大きいほど小さい）。既定 `2.0`、effortは7固定
 - `JPEG_QUALITY`: 配信時にJPEGへ再エンコードする品質。既定85
+
+## WebP・HEICのAVIF圧縮
+
+JPEG以外の非可逆画像（WebP非可逆・HEIC）の実体は、FilerWorkerがAVIFへ非可逆再エンコードする（るみ指定2026-12-17）。圧縮済み実体は `Data/<ID>_CP` に置き、`DATA_FILE.COMPRESS` が 3（Avif）になる。圧縮後が元以上なら破棄して素保存のまま。変換できないものも素保存で処理済み（IS_COMPRESSED）にする。
+
+対象外はそのまま素保存する: 可逆画像（PNG/APNG/GIF/WebP可逆等）、既にAVIFのもの（再変換は劣化が増えるだけ）、アニメーションWebP・HEICシーケンス、アルファ付きWebP（ffmpegのlibaomはアルファ付きAVIFを作れずアルファが落ちるため）。
+
+非可逆なので元へは戻らない。配信（GetServer / S3 Get）は元の形式へ再エンコードして返し、Rangeもその形式に対して効く。HEICだけは再エンコード手段が重く互換性も悪いためJPEGで配信し、MIMETYPE列もimage/jpegへ書き換える。HEADは展開せず、SIZE列（圧縮時に計測した配信形式のサイズ）を返す。HASH/ETagは元アップロードのBLAKE3のまま。変換前後で寸法が変わっていたら壊れているとみなして破棄する（HEICグリッドのタイルだけ拾った場合の検出）。
+
+変換には外部コマンド `ffmpeg`（libaom・libwebp入り）が必要。Debian/Ubuntuなら `apt install ffmpeg`。コマンドや必要なエンコーダが無い環境では圧縮を諦めて素保存のままにし、処理済みフラグは立てない（入れて再起動すれば遡及圧縮で拾われる）。ただし圧縮済み実体がある状態で `ffmpeg` を消すと配信できなくなるので注意。AVIFエンコードは重く、圧縮はワーカーの1スレッドで直列にやるので、その間は処理・削除キューも止まる（12MPで数秒程度、still-picture・cpu-used 6）。画素数が上限を超える画像は変換しない。
+
+Config.ini（任意設定）:
+
+```ini
+[COMPRESS]
+FFMPEG="ffmpeg"
+AVIF_CRF=32
+WEBP_QUALITY=85
+AVIF_MAX_PIXELS=50000000
+```
+
+- `FFMPEG`: コマンドのパス。既定はPATHから探す
+- `AVIF_CRF`: libaom-av1のCRF（0〜63、大きいほど小さい）。既定32
+- `WEBP_QUALITY`: 配信時にWebPへ再エンコードする品質。既定85
+- `AVIF_MAX_PIXELS`: これより画素数が多い画像はAVIF変換しない。既定50000000（50MP）。上限を上げて再起動すれば遡及圧縮で拾われる
