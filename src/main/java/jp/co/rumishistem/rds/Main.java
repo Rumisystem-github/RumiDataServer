@@ -176,6 +176,15 @@ public class Main {
 			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD CONSTRAINT `fk_data_link_bucket` FOREIGN KEY (`BUCKET`) REFERENCES `DATA_BUCKET` (`NAME`);")
 		);
 
+		//V10
+		SQLMigrationer.add(
+			//圧縮処理済みフラグ（小さくならず破棄した場合も含む）。
+			//COMPRESS列は実体の形式（0=None、1=Zstd）、こちらは処理済みかどうか。
+			//これが無いと圧縮しても小さくならないテキストを起動のたびに再試行してしまう
+			new MigrationSQLSCript("ALTER TABLE `DATA_FILE` ADD COLUMN `IS_COMPRESSED` BOOLEAN NOT NULL DEFAULT FALSE COMMENT '圧縮済み' AFTER `COMPRESS`;"),
+			new MigrationSQLSCript("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = TRUE WHERE `COMPRESS` != 0;")
+		);
+
 		try {
 			SQLMigrationer.migration("DATA");
 		} catch (Exception ex) {

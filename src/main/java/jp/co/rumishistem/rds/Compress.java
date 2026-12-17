@@ -16,7 +16,8 @@ import jp.co.rumishistem.rds.Type.CompressType;
  * 実体ファイルの圧縮まわり。
  * 圧縮対象はテキスト系MimeTypeだけ（るみ指定、2026-12-17）。
  * 実体の置き場所は、素が Data/<ID>、zstd圧縮済みが Data/<ID>_CP で、
- * どちらを読むかはDATA_FILE.COMPRESS列で決まる。
+ * どちらを読むかはDATA_FILE.COMPRESS列で決まる（実体の形式）。
+ * IS_COMPRESSED列は圧縮処理済みかどうか（小さくならず破棄した場合も含む）で、再試行防止用。
  * 圧縮は_CPへ書いて検証し、COMPRESS列の更新をcommitしてから素を消す順序にすることで、
  * 途中でクラッシュしても「DBの指す実体が必ず存在する」状態を保つ。
  */

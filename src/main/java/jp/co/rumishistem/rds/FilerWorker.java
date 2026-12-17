@@ -74,9 +74,10 @@ public class FilerWorker {
 			//圧縮途中で落ちた残骸を片付ける
 			cleanup_compress_orphan(sql);
 
-			//未圧縮のテキストファイルを圧縮キューへ集める（遡及圧縮）
+			//圧縮未処理のテキストファイルを圧縮キューへ集める（遡及圧縮）。
+			//IS_COMPRESSEDは小さくならず破棄した場合も立つので、再試行はしない
 			Map<String, SQLValue>[] compress_select = sql.select_execute(
-				"SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `COMPRESS` = ?;",
+				"SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `IS_COMPRESSED` = 0 AND `COMPRESS` = ?;",
 				new Object[] { CompressType.None.v }
 			);
 			for (Map<String, SQLValue> row : compress_select) {
@@ -201,6 +202,7 @@ public class FilerWorker {
 	 * テキストファイルのzstd圧縮。
 	 * _CPへ圧縮して書き、解凍ハッシュで検証し、COMPRESS列の更新をcommitしてから素を消す。
 	 * 圧縮後が元以上なら_CPを破棄して素保存のまま（COMPRESS=None）。
+	 * COMPRESS列は実体の形式、IS_COMPRESSEDは圧縮処理済み（破棄した場合も含む）を示す。
 	 * ※冪等性大事: どこで落ちても再実行で壊れない
 	 */
 	private static void compress_work(long file_id) {
@@ -208,11 +210,17 @@ public class FilerWorker {
 			SQLC sql = SQL.new_connection();
 			try {
 				Map<String, SQLValue>[] select = sql.select_execute(
-					"SELECT `COMPRESS`, `MIMETYPE`, `SIZE`, `HASH` FROM `DATA_FILE` WHERE `ID` = ?;",
+					"SELECT `COMPRESS`, `IS_COMPRESSED`, `MIMETYPE`, `SIZE`, `HASH` FROM `DATA_FILE` WHERE `ID` = ?;",
 					new Object[] { file_id }
 				);
 				if (select.length == 0) return;
-				if (long_value(select[0].get("COMPRESS")) != CompressType.None.v) return;
+				if (long_value(select[0].get("IS_COMPRESSED")) != 0) return;
+				if (long_value(select[0].get("COMPRESS")) != CompressType.None.v) {
+					//実体は圧縮済み形式なのにフラグが立っていない行（移行前等）は揃える
+					sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+					sql.commit();
+					return;
+				}
 				String mimetype = null;
 				if (select[0].get("MIMETYPE").is_null() == false) mimetype = select[0].get("MIMETYPE").as_string();
 				if (Compress.is_text_mimetype(mimetype) == false) return;
@@ -230,9 +238,12 @@ public class FilerWorker {
 				Files.deleteIfExists(cp_path);
 				long compressed_size = Compress.compress_file(plain_path, cp_path);
 
-				//圧縮前のほうが小さければ圧縮は破棄する
+				//圧縮前のほうが小さければ圧縮は破棄する。
+				//処理済みとして記録し、起動のたびに再試行しない
 				if (compressed_size >= size) {
 					Files.deleteIfExists(cp_path);
+					sql.update_execute("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { file_id });
+					sql.commit();
 					return;
 				}
 
@@ -256,7 +267,7 @@ public class FilerWorker {
 				//COMPRESS列を切り替えてcommitしてから素を消す。
 				//commit前に落ちれば_CPが残骸として起動時に消え、素が正のまま。
 				//commit後に落ちれば素が残骸として起動時に消え、_CPが正になる
-				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ? WHERE `ID` = ?;", new Object[] { CompressType.Zstd.v, file_id });
+				sql.update_execute("UPDATE `DATA_FILE` SET `COMPRESS` = ?, `IS_COMPRESSED` = 1 WHERE `ID` = ?;", new Object[] { CompressType.Zstd.v, file_id });
 				sql.commit();
 				Files.deleteIfExists(plain_path);
 
