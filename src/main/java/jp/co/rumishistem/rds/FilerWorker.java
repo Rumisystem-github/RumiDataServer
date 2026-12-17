@@ -4,6 +4,8 @@ import java.io.FileInputStream;
 import java.nio.file.*;
 import java.sql.SQLException;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -17,6 +19,9 @@ public class FilerWorker {
 	private static LinkedBlockingQueue<Long> process_queue = new LinkedBlockingQueue<>();
 	private static LinkedBlockingQueue<Long> delete_queue = new LinkedBlockingQueue<>();
 	private static LinkedBlockingQueue<Long> compress_queue = new LinkedBlockingQueue<>();
+	//圧縮中のファイルID。同じ実体への重複投入（重複排除で同じファイルに複数リンクが付いた場合等）を
+	//複数スレッドで同時に触らないための番。処理中のものは先行スレッドが最後までやるので重複分は捨ててよい
+	private static Set<Long> compress_in_progress = ConcurrentHashMap.newKeySet();
 
 	/**
 	 * ファイラーのワーカーを起動します
@@ -24,7 +29,40 @@ public class FilerWorker {
 	 */
 	public static void start() {
 		init();
+		//圧縮は専用スレッドで回す。AVIF可逆等は1枚数秒かかるので、
+		//処理・削除キューと同じスレッドだとその間アップロード処理と削除が止まってしまう
+		int compress_threads = Math.max(1, Config.Compress.Threads);
+		for (int i = 0; i < compress_threads; i++) {
+			Thread thread = new Thread(new Runnable() {
+				@Override
+				public void run() {
+					compress_loop();
+				}
+			});
+			thread.setName("rds-compress-" + i);
+			thread.start();
+		}
+		Main.logger.print(SeverityLevel.Informational, "[ FILER ] 圧縮スレッドを" + compress_threads + "本起動しました");
 		work();
+	}
+
+	/**
+	 * 圧縮専用スレッドのループ
+	 */
+	private static void compress_loop() {
+		try {
+			while (true) {
+				Long file_id = compress_queue.take();
+				if (compress_in_progress.add(file_id) == false) continue;
+				try {
+					compress_work(file_id);
+				} finally {
+					compress_in_progress.remove(file_id);
+				}
+			}
+		} catch (InterruptedException ex) {
+			return;
+		}
 	}
 
 	/**
@@ -43,9 +81,24 @@ public class FilerWorker {
 
 	/**
 	 * 圧縮キューを追加します（ファイルID）
+	 * 実行順序は「処理→圧縮」。呼び出し側はリンクのIS_PROCESSED=1をcommitした後でのみ
+	 * 入れること（process_work・S3 Putともcommit後）。未処理リンクのtmpは圧縮しない。
+	 * compress_work側でも開始時と確定前に再確認するので、順序が崩れた投入は弾かれる
 	 */
 	public static void add_compress_queue(long file_id) throws InterruptedException {
 		compress_queue.put(file_id);
+	}
+
+	/**
+	 * 処理済みで削除待ちでないリンクが1件でもあるか。
+	 * 圧縮対象はこの条件を満たす実体のみ（未処理・削除待ちだけの実体は圧縮しない）
+	 */
+	private static boolean has_live_processed_link(SQLC sql, long file_id) throws SQLException {
+		Map<String, SQLValue>[] select = sql.select_execute(
+			"SELECT `ID` FROM `DATA_LINK` WHERE `FILE` = ? AND `IS_PROCESSED` = 1 AND `IS_DELETED` = 0 LIMIT 1;",
+			new Object[] { file_id }
+		);
+		return select.length > 0;
 	}
 
 	/**
@@ -75,9 +128,12 @@ public class FilerWorker {
 			cleanup_compress_orphan(sql);
 
 			//圧縮未処理のテキスト・JPEG・WebP/HEICファイルを圧縮キューへ集める（遡及圧縮）。
-			//IS_COMPRESSEDは小さくならず破棄した場合も立つので、再試行はしない
+			//IS_COMPRESSEDは小さくならず破棄した場合も立つので、再試行はしない。
+			//対象は処理済みで削除待ちでないリンクがある実体のみ。未処理リンクは処理完了時に
+			//process_workから入るし、削除待ちだけの実体はdelete_workで消えるので圧縮しない
 			Map<String, SQLValue>[] compress_select = sql.select_execute(
-				"SELECT `ID`, `MIMETYPE` FROM `DATA_FILE` WHERE `IS_COMPRESSED` = 0 AND `COMPRESS` = ?;",
+				"SELECT f.`ID`, f.`MIMETYPE` FROM `DATA_FILE` f WHERE f.`IS_COMPRESSED` = 0 AND f.`COMPRESS` = ? "
+				+ "AND EXISTS (SELECT 1 FROM `DATA_LINK` l WHERE l.`FILE` = f.`ID` AND l.`IS_PROCESSED` = 1 AND l.`IS_DELETED` = 0);",
 				new Object[] { CompressType.None.v }
 			);
 			for (Map<String, SQLValue> row : compress_select) {
@@ -181,12 +237,6 @@ public class FilerWorker {
 					did_work = true;
 				}
 
-				Long compress_file_id = compress_queue.poll();
-				if (compress_file_id != null) {
-					compress_work(compress_file_id);
-					did_work = true;
-				}
-
 				//何も無ければ1秒待つ（反応速度は不要）
 				if (did_work == false) {
 					Long link_id = process_queue.poll(1, TimeUnit.SECONDS);
@@ -218,6 +268,9 @@ public class FilerWorker {
 					new Object[] { file_id }
 				);
 				if (select.length == 0) return;
+				//処理済みで削除待ちでないリンクが無い実体は圧縮しない（未処理・削除待ちのみ）。
+				//処理済みフラグは立てない。処理完了や再アップロードで生き返れば、その時に再投入される
+				if (has_live_processed_link(sql, file_id) == false) return;
 				if (bool_value(select[0].get("IS_COMPRESSED"))) return;
 				if (long_value(select[0].get("COMPRESS")) != CompressType.None.v) {
 					//実体は圧縮済み形式なのにフラグが立っていない行（移行前等）は揃える
@@ -432,6 +485,15 @@ public class FilerWorker {
 						Main.logger.print(SeverityLevel.Error, "[ FILER ] ファイル<" + file_id + ">の圧縮検証に失敗したので破棄しました");
 						return;
 					}
+				}
+
+				//圧縮中に削除された（生きている処理済みリンクが無くなった）場合は確定しない。
+				//_CPを捨てれば、素と行の後始末はdelete_work側に任せられる。
+				//この確認の後に削除が割り込んでも、_CPは既に有るのでdelete_workが素と一緒に消す
+				if (has_live_processed_link(sql, file_id) == false) {
+					Files.deleteIfExists(cp_path);
+					Main.logger.print(SeverityLevel.Informational, "[ FILER ] ファイル<" + file_id + ">は圧縮中に削除されたので圧縮を破棄しました");
+					return;
 				}
 
 				//COMPRESS列を切り替えてcommitしてから素を消す。

@@ -61,6 +61,9 @@ public class Config {
 		//これより画素数が多い画像はAVIF変換しない（エンコードが重くワーカーを塞ぐため）。
 		//上限を上げて再起動すれば遡及圧縮で拾われるよう、処理済みフラグは立てない
 		public static int AvifMaxPixels = 50000000;
+		//圧縮専用スレッド数。処理・削除キューとは別スレッドで回す（AVIF可逆は1枚数秒かかり、
+		//同じスレッドだとその間アップロード処理と削除が止まるため）。libaom自体も並列に使うので増やしすぎ注意
+		public static int Threads = 2;
 	}
 
 	public static class Redis {
@@ -141,6 +144,7 @@ public class Config {
 		if (config.get("COMPRESS.AVIF_CRF") != null) Compress.AvifCrf = (int)config.get("COMPRESS.AVIF_CRF");
 		if (config.get("COMPRESS.WEBP_QUALITY") != null) Compress.WebpQuality = (int)config.get("COMPRESS.WEBP_QUALITY");
 		if (config.get("COMPRESS.AVIF_MAX_PIXELS") != null) Compress.AvifMaxPixels = (int)config.get("COMPRESS.AVIF_MAX_PIXELS");
+		if (config.get("COMPRESS.THREADS") != null) Compress.Threads = (int)config.get("COMPRESS.THREADS");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");
