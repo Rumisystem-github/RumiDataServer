@@ -64,6 +64,14 @@ public class Main {
 				GetServer.start();
 			}
 		}).start();
+
+		//RDSCPサーバー（RNTP上、LAN内専用）
+		new Thread(new Runnable() {
+			@Override
+			public void run() {
+				RDSCP.start();
+			}
+		}).start();
 	}
 
 	private static void sql_migration() {

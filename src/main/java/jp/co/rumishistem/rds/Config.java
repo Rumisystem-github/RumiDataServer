@@ -72,6 +72,11 @@ public class Config {
 		public static int DecodeCacheTtlHours = 24;
 	}
 
+	public static class Rdscp {
+		//RNTP（UDP）で待ち受けるポート
+		public static int Port = 9502;
+	}
+
 	public static class Redis {
 		public static String Host;
 		public static int Port;
@@ -153,6 +158,9 @@ public class Config {
 		if (config.get("COMPRESS.THREADS") != null) Compress.Threads = (int)config.get("COMPRESS.THREADS");
 		if (config.get("COMPRESS.DECODE_CACHE_MAX_MB") != null) Compress.DecodeCacheMaxMb = (int)config.get("COMPRESS.DECODE_CACHE_MAX_MB");
 		if (config.get("COMPRESS.DECODE_CACHE_TTL_HOURS") != null) Compress.DecodeCacheTtlHours = (int)config.get("COMPRESS.DECODE_CACHE_TTL_HOURS");
+
+		//RDSCPは任意設定。無ければ既定値（UDP 9502）
+		if (config.get("RDSCP.PORT") != null) Rdscp.Port = (int)config.get("RDSCP.PORT");
 
 		Redis.Host = (String)config.get("REDIS.HOST");
 		Redis.Port = (int)config.get("REDIS.PORT");
