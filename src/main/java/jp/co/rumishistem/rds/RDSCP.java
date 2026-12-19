@@ -50,9 +50,12 @@ public class RDSCP {
 	private final static long SEND_ACK_TIMEOUT_MS = 120 * 1000L;
 
 	private static RNTP node;
-	private final static ExecutorService executor = Executors.newCachedThreadPool();
+	//既読待ちで長時間塞がる処理があるため上限を付ける
+	private final static ExecutorService executor = Executors.newFixedThreadPool(32);
 	//送信成功（既読）待ち: RNTPメッセージID -> ラッチ
 	private final static ConcurrentHashMap<Long, AckWaiter> ack_map = new ConcurrentHashMap<>();
+	//待ち受け登録前に届いた送信結果: RNTPメッセージID -> 成功か
+	private final static ConcurrentHashMap<Long, Boolean> ack_done_map = new ConcurrentHashMap<>();
 	//アップロード中セッション: 送信元アドレス + トランザクションID -> セッション
 	private final static ConcurrentHashMap<String, UploadSession> upload_map = new ConcurrentHashMap<>();
 
@@ -91,12 +94,16 @@ public class RDSCP {
 				@Override
 				public void on_message(final RNTPMessage message) {
 					//RNTPのイベントループを塞がないよう別スレッドで処理する
-					executor.execute(new Runnable() {
+					try {
+						executor.execute(new Runnable() {
 						@Override
 						public void run() {
 							handle_message(message);
 						}
-					});
+						});
+					} catch (java.util.concurrent.RejectedExecutionException ex) {
+						Main.logger.print(SeverityLevel.Error, "[ RDSCP ] 処理スレッドが不足しています");
+					}
 				}
 			});
 			node.set_send_listener(new RNTP.SendListener() {
@@ -106,13 +113,19 @@ public class RDSCP {
 					if (waiter != null) {
 						waiter.success = true;
 						waiter.latch.countDown();
+					} else {
+						ack_done_map.put(message_id, Boolean.TRUE);
 					}
 				}
 
 				@Override
 				public void on_send_failure(long message_id) {
 					AckWaiter waiter = ack_map.remove(message_id);
-					if (waiter != null) waiter.latch.countDown();
+					if (waiter != null) {
+						waiter.latch.countDown();
+					} else {
+						ack_done_map.put(message_id, Boolean.FALSE);
+					}
 				}
 			});
 			node.start();
@@ -127,6 +140,7 @@ public class RDSCP {
 	private static void handle_message(RNTPMessage message) {
 		byte[] data = message.get_data();
 		InetSocketAddress from = message.get_from();
+		long response_tid = -1;
 		try {
 			//データフレーム（UPLOADの本体）: [tid][0x11][本文長][オフセット(u64)][データ]
 			if (data.length >= 9 && (data[4] & 0xFF) == 0x11) {
@@ -139,6 +153,7 @@ public class RDSCP {
 			if (data[0] != 'R' || data[1] != 'D' || data[2] != 'S' || data[3] != 'C' || data[4] != 'P') return;
 			if (data[5] != 0x00) return;
 			long tid = get_u32(data, 6);
+			response_tid = tid;
 			int command = data[10] & 0xFF;
 			long arg_length = get_u32(data, 11);
 			if (arg_length != data.length - 15) {
@@ -177,6 +192,13 @@ public class RDSCP {
 		} catch (Exception ex) {
 			ex.printStackTrace();
 			Main.logger.print(SeverityLevel.Error, "[ RDSCP ] 処理に失敗しました: " + ex.getMessage());
+			//クライアントをタイムアウトまで待たせない
+			if (response_tid >= 0) {
+				try {
+					send_response(from, response_tid, 0x40, null);
+				} catch (Exception ignored) {
+				}
+			}
 		}
 	}
 
@@ -196,13 +218,32 @@ public class RDSCP {
 			send_response(from, tid, 0x40, null);
 			return;
 		}
+		//バケットは事前登録必須（Filerの自動登録をRDSCP経由で素通りさせない）
+		if (bucket_exists(bucket) == false) {
+			send_response(from, tid, 0x40, null);
+			return;
+		}
+		//tmp置き場の空き容量を超えるアップロードは受け付けない
+		if (size.longValue() > Files.getFileStore(Config.Dir.Tmp).getUsableSpace()) {
+			send_response(from, tid, 0x40, null);
+			return;
+		}
+		//同じ送信元・tidのセッションが進行中なら重複として弾く
+		if (upload_map.containsKey(upload_key(from, tid))) {
+			send_response(from, tid, 0x40, null);
+			return;
+		}
 
 		UploadSession session = new UploadSession();
 		session.filer_id = Filer.upload_prepare(bucket, name, false);
 		session.size = size.longValue();
 		session.received = 0;
 		session.last_activity_ms = System.currentTimeMillis();
-		upload_map.put(upload_key(from, tid), session);
+		if (upload_map.putIfAbsent(upload_key(from, tid), session) != null) {
+			Filer.upload_cancel(session.filer_id);
+			send_response(from, tid, 0x40, null);
+			return;
+		}
 
 		send_response(from, tid, 0x10, null);
 
@@ -370,17 +411,22 @@ public class RDSCP {
 
 		//実体は先に開く（圧縮確定で素が消えても開いたまま読み続けられる）
 		try (InputStream in = Compress.open_input(served_path, served_type)) {
+			//実体が短い場合はヘッダーを送る前に失敗させる
+			in.skipNBytes(start);
 			//最初の0x21: これから送るバイト数
 			byte[] size_body = new byte[8];
 			put_u64(size_body, 0, length);
 			if (send_response_wait_ack(from, tid, 0x21, size_body) == false) return;
 
-			in.skipNBytes(start);
 			byte[] buffer = new byte[CHUNK_SIZE];
 			long remain = length;
 			while (remain > 0) {
 				int read = in.read(buffer, 0, (int)Math.min(buffer.length, remain));
-				if (read < 0) break;
+				if (read <= 0) {
+					//告知したバイト数に満たないまま終わる場合は失敗を明示する
+					send_response(from, tid, 0x40, null);
+					return;
+				}
 				byte[] chunk = new byte[read];
 				System.arraycopy(buffer, 0, chunk, 0, read);
 				//RNTPメッセージ同士の到着順は保証されないので、既読を待ってから次を送る
@@ -437,6 +483,19 @@ public class RDSCP {
 		}
 	}
 
+	private static boolean bucket_exists(String bucket) throws Exception {
+		SQLC sql = SQL.new_connection();
+		try {
+			Map<String, SQLValue>[] select = sql.select_execute(
+				"SELECT `NAME` FROM `DATA_BUCKET` WHERE `NAME` = ?;",
+				new Object[] { bucket }
+			);
+			return select.length > 0;
+		} finally {
+			sql.close();
+		}
+	}
+
 	private static boolean valid_bucket_name(String bucket, String name) {
 		if (bucket == null || name == null) return false;
 		if (bucket.length() == 0 || bucket.length() > 63) return false;
@@ -458,13 +517,18 @@ public class RDSCP {
 					long now = System.currentTimeMillis();
 					for (Map.Entry<String, UploadSession> entry : upload_map.entrySet()) {
 						UploadSession session = entry.getValue();
-						if (now - session.last_activity_ms > UPLOAD_TIMEOUT_MS) {
-							if (upload_map.remove(entry.getKey(), session)) {
-								Filer.upload_cancel(session.filer_id);
-								Main.logger.print(SeverityLevel.Error, "[ RDSCP ] アップロードがタイムアウトしたので取り消しました");
+						//データ処理中なら待ってから、活動時刻を再確認する
+						synchronized (session) {
+							if (now - session.last_activity_ms > UPLOAD_TIMEOUT_MS) {
+								if (upload_map.remove(entry.getKey(), session)) {
+									Filer.upload_cancel(session.filer_id);
+									Main.logger.print(SeverityLevel.Error, "[ RDSCP ] アップロードがタイムアウトしたので取り消しました");
+								}
 							}
 						}
 					}
+					//取りこぼし防止用キャッシュが際限なく増えないよう掃除する
+					if (ack_done_map.size() > 10000) ack_done_map.clear();
 				}
 			}
 		});
@@ -508,9 +572,15 @@ public class RDSCP {
 		long message_id = node.send(from, build_response(tid, status, body));
 		AckWaiter waiter = new AckWaiter();
 		ack_map.put(message_id, waiter);
-		//既読は最速でも往復が要るため、登録前に届くことは実質ない
+		//登録前に送信結果が届いていたらそれを使う
+		Boolean done = ack_done_map.remove(message_id);
+		if (done != null) {
+			ack_map.remove(message_id);
+			return done.booleanValue();
+		}
 		boolean acked = waiter.latch.await(SEND_ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 		ack_map.remove(message_id);
+		ack_done_map.remove(message_id);
 		return acked && waiter.success;
 	}
 
