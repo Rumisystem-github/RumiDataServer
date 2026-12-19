@@ -75,7 +75,7 @@ public class Filer {
 		try {
 			//バケットは外部キー先なので、未登録なら自動登録する
 			sql.update_execute("INSERT IGNORE INTO `DATA_BUCKET` (`NAME`) VALUES (?);", new Object[] { session.bucket });
-			sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`) VALUES (?, NULL, 0, 0, ?, ?, ?);", new Object[] {
+			sql.update_execute("INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET_ID`, `NAME`) VALUES (?, NULL, 0, 0, ?, (SELECT `ID` FROM `DATA_BUCKET` WHERE `NAME` = ?), ?);", new Object[] {
 				session.link_id,
 				session.is_public,
 				session.bucket,
@@ -121,7 +121,7 @@ public class Filer {
 
 		try {
 			//探す
-			Map<String, SQLValue>[] select = sql.select_execute("SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;", new Object[] { bucket, name });
+			Map<String, SQLValue>[] select = sql.select_execute("SELECT l.`ID` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? AND l.`NAME` = ?;", new Object[] { bucket, name });
 			if (select.length == 0) throw new FileNotFoundException();
 
 			long link_id = long_value(select[0].get("ID"));

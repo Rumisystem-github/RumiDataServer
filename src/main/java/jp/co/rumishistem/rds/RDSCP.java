@@ -442,9 +442,9 @@ public class RDSCP {
 		try {
 			Map<String, SQLValue>[] select = sql.select_execute(
 				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, "
-				+ "f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, f.`SIZE` AS SIZE, l.`CONTENT_TYPE` AS CONTENT_TYPE "
-				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
-				+ "WHERE l.`BUCKET` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
+				+ "f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, f.`SIZE` AS SIZE, m.`CONTENT_TYPE` AS CONTENT_TYPE "
+				+ "FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` LEFT JOIN `DATA_LINK_METADATA` m ON m.`LINK_ID` = l.`ID` "
+				+ "WHERE b.`NAME` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
 				new Object[] { bucket, name }
 			);
 			if (select.length == 0) return null;
@@ -474,7 +474,7 @@ public class RDSCP {
 		SQLC sql = SQL.new_connection();
 		try {
 			Map<String, SQLValue>[] select = sql.select_execute(
-				"SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;",
+				"SELECT l.`ID` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? AND l.`NAME` = ?;",
 				new Object[] { bucket, name }
 			);
 			return select.length > 0;
