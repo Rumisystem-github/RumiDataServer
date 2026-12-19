@@ -202,12 +202,13 @@ public class RDSCP {
 		}
 	}
 
-	//0x01 UPLOAD。引数はRSDF（BUCKET / NAME / SIZE）。同名上書き不可、非公開で登録する
+	//0x01 UPLOAD。引数はRSDF（BUCKET / NAME / SIZE / PUBLIC）。同名上書き不可。PUBLICが真なら公開で登録する(省略時は非公開)
 	private static void handle_upload(InetSocketAddress from, long tid, byte[] arg) throws Exception {
 		LinkedHashMap<String, Object> dict = decode_arg(arg);
 		String bucket = arg_string(dict, "BUCKET");
 		String name = arg_string(dict, "NAME");
 		Long size = arg_long(dict, "SIZE");
+		boolean is_public = arg_boolean(dict, "PUBLIC");
 		if (valid_bucket_name(bucket, name) == false || size == null || size.longValue() < 0) {
 			send_response(from, tid, 0x40, null);
 			return;
@@ -235,7 +236,7 @@ public class RDSCP {
 		}
 
 		UploadSession session = new UploadSession();
-		session.filer_id = Filer.upload_prepare(bucket, name, false);
+		session.filer_id = Filer.upload_prepare(bucket, name, is_public);
 		session.size = size.longValue();
 		session.received = 0;
 		session.last_activity_ms = System.currentTimeMillis();
@@ -554,6 +555,13 @@ public class RDSCP {
 		Object value = dict.get(key);
 		if (value instanceof String) return (String)value;
 		return null;
+	}
+
+	private static boolean arg_boolean(LinkedHashMap<String, Object> dict, String key) {
+		Object value = dict.get(key);
+		if (value instanceof Boolean) return ((Boolean)value).booleanValue();
+		if (value instanceof Number) return ((Number)value).longValue() != 0;
+		return false;
 	}
 
 	private static Long arg_long(LinkedHashMap<String, Object> dict, String key) {
