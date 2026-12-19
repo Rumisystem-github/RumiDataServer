@@ -1,3 +1,5 @@
+.vscode
+
 target/
 pom.xml.tag
 pom.xml.releaseBackup
@@ -17,3 +19,5 @@ buildNumber.properties
 .classpath
 
 Config.ini
+tmp/
+data/

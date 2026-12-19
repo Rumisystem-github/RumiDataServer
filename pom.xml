@@ -1,54 +1,104 @@
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/maven-v4_0_0.xsd">
 	<modelVersion>4.0.0</modelVersion>
-
-	<groupId>su.rumishistem</groupId>
-	<artifactId>rumidataserver</artifactId>
-	<version>0.0.1-SNAPSHOT</version>
+	<groupId>jp.co.rumishistem</groupId>
+	<artifactId>rds</artifactId>
 	<packaging>jar</packaging>
-
-	<name>rumidataserver</name>
+	<version>1.0</version>
+	<name>rds</name>
 	<url>http://maven.apache.org</url>
 
 	<properties>
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<maven.compiler.source>25</maven.compiler.source>
 		<maven.compiler.target>25</maven.compiler.target>
+		<maven.compiler.release>25</maven.compiler.release>
 	</properties>
-
 
 	<repositories>
 		<repository>
-			<id>rumishistem-repo</id>
+			<id>java-net-repo</id>
 			<url>https://repo.rumia.me/maven2/</url>
 		</repository>
 	</repositories>
 
 	<dependencies>
 		<dependency>
-			<groupId>su.rumishistem</groupId>
-			<artifactId>rumi_java_lib</artifactId>
-			<version>13.67</version>
+			<groupId>junit</groupId>
+			<artifactId>junit</artifactId>
+			<version>3.8.1</version>
+			<scope>test</scope>
 		</dependency>
+
+		<!--ログ-->
 		<dependency>
-			<groupId>io.netty</groupId>
-			<artifactId>netty-all</artifactId>
-			<version>4.1.99.Final</version>
+			<groupId>su.rumishistem</groupId>
+			<artifactId>rumi_java_logger</artifactId>
+			<version>1.4</version>
+		</dependency>
+
+		<!--SQL-->
+		<dependency>
+			<groupId>su.rumishistem</groupId>
+			<artifactId>rumi_java_sql</artifactId>
+			<version>4.14</version>
+		</dependency>
+
+		<!--RSDF-->
+		<dependency>
+			<groupId>su.rumishistem</groupId>
+			<artifactId>rsdf-java</artifactId>
+			<version>2.2.1</version>
+		</dependency>
+
+		<!--LibJRumiserver-->
+		<dependency>
+			<groupId>jp.co.rumishistem</groupId>
+			<artifactId>libjrumiserver</artifactId>
+			<version>1.3.1</version>
+		</dependency>
+
+		<!--BouncyCastle-->
+		<dependency>
+			<groupId>org.bouncycastle</groupId>
+			<artifactId>bcprov-jdk18on</artifactId>
+			<version>1.87</version>
+		</dependency>
+
+		<!--RNTP（RDSCPの土台）-->
+		<dependency>
+			<groupId>jp.rumi_room</groupId>
+			<artifactId>rntp_java</artifactId>
+			<version>1.1.1</version>
+		</dependency>
+
+		<!--zstd（ネイティブライブラリ同梱）-->
+		<dependency>
+			<groupId>com.github.luben</groupId>
+			<artifactId>zstd-jni</artifactId>
+			<version>1.6.0-2</version>
 		</dependency>
 	</dependencies>
 
 	<build>
 		<finalName>${project.artifactId}-${project.version}</finalName>
+		<resources>
+			<resource>
+				<directory>src/main/resources</directory>
+				<filtering>true</filtering>
+			</resource>
+		</resources>
 		<plugins>
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-assembly-plugin</artifactId>
 				<version>3.6.0</version>
 				<configuration>
+					<finalName>${project.artifactId}-${project.version}-full</finalName>
+					<appendAssemblyId>false</appendAssemblyId>
 					<archive>
 						<manifest>
-							<mainClass>${project.groupId}.${project.artifactId}.Main</mainClass>
+							<mainClass>jp.co.rumishistem.rds.Main</mainClass>
 						</manifest>
 					</archive>
 					<descriptorRefs>
