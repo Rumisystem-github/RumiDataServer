@@ -127,7 +127,7 @@ public class OldRdsMigration {
 	 * 新側に同名リンクが有るか調べる
 	 */
 	private static int link_state(String bucket, String name) throws Exception {
-		Map<String, SQLValue>[] select = SQL.new_auto_commit_connection().select_execute("SELECT `IS_DELETED` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;", new Object[] { bucket, name });
+		Map<String, SQLValue>[] select = SQL.new_auto_commit_connection().select_execute("SELECT l.`IS_DELETED` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? AND l.`NAME` = ?;", new Object[] { bucket, name });
 		if (select.length == 0) return LINK_NONE;
 		if (bool_value(select[0].get("IS_DELETED"))) return LINK_DELETED;
 		return LINK_EXISTS;

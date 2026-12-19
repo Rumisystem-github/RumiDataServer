@@ -43,7 +43,7 @@ import su.rumishistem.rumi_java_sql.SQLValue;
  * S3互換サーバー。
  * path-style（http://host:port/bucket/key）を基本とし、
  * Config.iniの[S3] DOMAINを設定した場合はvirtual-host-styleも受ける。
- * バケットはDATA_BUCKET登録テーブルで管理し、DATA_LINK.BUCKETはそこへの外部キー。
+ * バケットはDATA_BUCKET登録テーブルで管理し、DATA_LINK.BUCKET_IDはそこへの外部キー。
  * オブジェクト実体はDATA_FILE/Data配下、リンクはDATA_LINKで管理する。
  */
 public class S3Server {
@@ -338,7 +338,7 @@ public class S3Server {
 				throw new S3Exception("NoSuchBucket", 404, "バケットが存在しません");
 			}
 			Map<String, SQLValue>[] select = sql.select_execute(
-				"SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? LIMIT 1;",
+				"SELECT l.`ID` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? LIMIT 1;",
 				new Object[] { bucket }
 			);
 			if (select.length > 0) {
@@ -366,7 +366,7 @@ public class S3Server {
 	}
 
 	private static boolean bucket_exists(SQLC sql, String bucket) throws Exception {
-		//DATA_LINK.BUCKETはDATA_BUCKETへの外部キーなので、登録テーブルだけ見ればよい
+		//DATA_LINK.BUCKET_IDはDATA_BUCKETへの外部キーなので、登録テーブルだけ見ればよい
 		Map<String, SQLValue>[] select = sql.select_execute("SELECT `NAME` FROM `DATA_BUCKET` WHERE `NAME` = ?;", new Object[] { bucket });
 		return select.length > 0;
 	}
@@ -414,8 +414,8 @@ public class S3Server {
 			String like = escape_like(prefix) + "%";
 			Map<String, SQLValue>[] select = sql.select_execute(
 				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, l.`NAME` AS NAME, f.`SIZE` AS SIZE, f.`HASH` AS HASH, f.`COMPRESS` AS COMPRESS "
-				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
-				+ "WHERE l.`BUCKET` = ? AND l.`IS_DELETED` = 0 AND l.`NAME` LIKE ? ESCAPE '\\\\' ORDER BY l.`NAME` ASC;",
+				+ "FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
+				+ "WHERE b.`NAME` = ? AND l.`IS_DELETED` = 0 AND l.`NAME` LIKE ? ESCAPE '\\\\' ORDER BY l.`NAME` ASC;",
 				new Object[] { bucket, like }
 			);
 			for (Map<String, SQLValue> row : select) {
@@ -598,7 +598,7 @@ public class S3Server {
 
 				//既存リンク（上書き対象）
 				Map<String, SQLValue>[] link_select = sql.select_execute(
-					"SELECT `ID`, `FILE` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;",
+					"SELECT l.`ID`, l.`FILE` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? AND l.`NAME` = ?;",
 					new Object[] { bucket, key }
 				);
 				Long old_file_id = null;
@@ -637,13 +637,22 @@ public class S3Server {
 				if (link_id == null) {
 					link_id = SnowFlake.gen();
 					sql.update_execute(
-						"INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET`, `NAME`, `CONTENT_TYPE`, `CACHE_CONTROL`, `CONTENT_DISPOSITION`, `CONTENT_ENCODING`) VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?);",
-						new Object[] { link_id, file_id, is_public, bucket, key, content_type, cache_control, content_disposition, content_encoding }
+						"INSERT INTO `DATA_LINK` (`ID`, `FILE`, `IS_PROCESSED`, `IS_DELETED`, `IS_PUBLIC`, `BUCKET_ID`, `NAME`) VALUES (?, ?, 1, 0, ?, (SELECT `ID` FROM `DATA_BUCKET` WHERE `NAME` = ?), ?);",
+						new Object[] { link_id, file_id, is_public, bucket, key }
 					);
 				} else {
 					sql.update_execute(
-						"UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1, `IS_DELETED` = 0, `IS_PUBLIC` = ?, `CONTENT_TYPE` = ?, `CACHE_CONTROL` = ?, `CONTENT_DISPOSITION` = ?, `CONTENT_ENCODING` = ? WHERE `ID` = ?;",
-						new Object[] { file_id, is_public, content_type, cache_control, content_disposition, content_encoding, link_id }
+						"UPDATE `DATA_LINK` SET `FILE` = ?, `IS_PROCESSED` = 1, `IS_DELETED` = 0, `IS_PUBLIC` = ? WHERE `ID` = ?;",
+						new Object[] { file_id, is_public, link_id }
+					);
+				}
+				//S3メタデータは別テーブル。全てNULLなら行自体を持たない
+				if (content_type == null && cache_control == null && content_disposition == null && content_encoding == null) {
+					sql.update_execute("DELETE FROM `DATA_LINK_METADATA` WHERE `LINK_ID` = ? LIMIT 1;", new Object[] { link_id });
+				} else {
+					sql.update_execute(
+						"INSERT INTO `DATA_LINK_METADATA` (`LINK_ID`, `CONTENT_TYPE`, `CACHE_CONTROL`, `CONTENT_DISPOSITION`, `CONTENT_ENCODING`) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE `CONTENT_TYPE` = VALUES(`CONTENT_TYPE`), `CACHE_CONTROL` = VALUES(`CACHE_CONTROL`), `CONTENT_DISPOSITION` = VALUES(`CONTENT_DISPOSITION`), `CONTENT_ENCODING` = VALUES(`CONTENT_ENCODING`);",
+						new Object[] { link_id, content_type, cache_control, content_disposition, content_encoding }
 					);
 				}
 				sql.commit();
@@ -870,9 +879,9 @@ public class S3Server {
 			}
 			Map<String, SQLValue>[] select = sql.select_execute(
 				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, l.`NAME` AS NAME, "
-				+ "f.`SIZE` AS SIZE, f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, l.`CONTENT_TYPE` AS CONTENT_TYPE, l.`CACHE_CONTROL` AS CACHE_CONTROL, l.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, l.`CONTENT_ENCODING` AS CONTENT_ENCODING "
-				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
-				+ "WHERE l.`BUCKET` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
+				+ "f.`SIZE` AS SIZE, f.`HASH` AS HASH, f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, m.`CONTENT_TYPE` AS CONTENT_TYPE, m.`CACHE_CONTROL` AS CACHE_CONTROL, m.`CONTENT_DISPOSITION` AS CONTENT_DISPOSITION, m.`CONTENT_ENCODING` AS CONTENT_ENCODING "
+				+ "FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` LEFT JOIN `DATA_LINK_METADATA` m ON m.`LINK_ID` = l.`ID` "
+				+ "WHERE b.`NAME` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
 				new Object[] { bucket, key }
 			);
 			if (select.length == 0) {
@@ -1030,7 +1039,7 @@ public class S3Server {
 		SQLC sql = SQL.new_connection();
 		try {
 			Map<String, SQLValue>[] select = sql.select_execute(
-				"SELECT `ID`, `FILE`, `IS_DELETED` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;",
+				"SELECT l.`ID`, l.`FILE`, l.`IS_DELETED` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? AND l.`NAME` = ?;",
 				new Object[] { bucket, key }
 			);
 			if (select.length == 0) return;

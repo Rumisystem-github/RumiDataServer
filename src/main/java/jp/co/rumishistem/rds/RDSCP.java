@@ -202,12 +202,13 @@ public class RDSCP {
 		}
 	}
 
-	//0x01 UPLOAD。引数はRSDF（BUCKET / NAME / SIZE）。同名上書き不可、非公開で登録する
+	//0x01 UPLOAD。引数はRSDF（BUCKET / NAME / SIZE / PUBLIC）。同名上書き不可。PUBLICが真なら公開で登録する(省略時は非公開)
 	private static void handle_upload(InetSocketAddress from, long tid, byte[] arg) throws Exception {
 		LinkedHashMap<String, Object> dict = decode_arg(arg);
 		String bucket = arg_string(dict, "BUCKET");
 		String name = arg_string(dict, "NAME");
 		Long size = arg_long(dict, "SIZE");
+		boolean is_public = arg_boolean(dict, "PUBLIC");
 		if (valid_bucket_name(bucket, name) == false || size == null || size.longValue() < 0) {
 			send_response(from, tid, 0x40, null);
 			return;
@@ -235,7 +236,7 @@ public class RDSCP {
 		}
 
 		UploadSession session = new UploadSession();
-		session.filer_id = Filer.upload_prepare(bucket, name, false);
+		session.filer_id = Filer.upload_prepare(bucket, name, is_public);
 		session.size = size.longValue();
 		session.received = 0;
 		session.last_activity_ms = System.currentTimeMillis();
@@ -442,9 +443,9 @@ public class RDSCP {
 		try {
 			Map<String, SQLValue>[] select = sql.select_execute(
 				"SELECT l.`ID` AS LINK_ID, l.`FILE` AS FILE_ID, l.`IS_PROCESSED` AS PROCESSED, "
-				+ "f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, f.`SIZE` AS SIZE, l.`CONTENT_TYPE` AS CONTENT_TYPE "
-				+ "FROM `DATA_LINK` l LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` "
-				+ "WHERE l.`BUCKET` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
+				+ "f.`MIMETYPE` AS MIMETYPE, f.`COMPRESS` AS COMPRESS, f.`SIZE` AS SIZE, m.`CONTENT_TYPE` AS CONTENT_TYPE "
+				+ "FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` LEFT JOIN `DATA_FILE` f ON f.`ID` = l.`FILE` LEFT JOIN `DATA_LINK_METADATA` m ON m.`LINK_ID` = l.`ID` "
+				+ "WHERE b.`NAME` = ? AND l.`NAME` = ? AND l.`IS_DELETED` = 0;",
 				new Object[] { bucket, name }
 			);
 			if (select.length == 0) return null;
@@ -474,7 +475,7 @@ public class RDSCP {
 		SQLC sql = SQL.new_connection();
 		try {
 			Map<String, SQLValue>[] select = sql.select_execute(
-				"SELECT `ID` FROM `DATA_LINK` WHERE `BUCKET` = ? AND `NAME` = ?;",
+				"SELECT l.`ID` FROM `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`ID` = l.`BUCKET_ID` WHERE b.`NAME` = ? AND l.`NAME` = ?;",
 				new Object[] { bucket, name }
 			);
 			return select.length > 0;
@@ -554,6 +555,13 @@ public class RDSCP {
 		Object value = dict.get(key);
 		if (value instanceof String) return (String)value;
 		return null;
+	}
+
+	private static boolean arg_boolean(LinkedHashMap<String, Object> dict, String key) {
+		Object value = dict.get(key);
+		if (value instanceof Boolean) return ((Boolean)value).booleanValue();
+		if (value instanceof Number) return ((Number)value).longValue() != 0;
+		return false;
 	}
 
 	private static Long arg_long(LinkedHashMap<String, Object> dict, String key) {

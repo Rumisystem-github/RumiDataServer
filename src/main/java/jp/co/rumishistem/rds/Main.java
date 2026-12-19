@@ -156,7 +156,11 @@ public class Main {
 			new MigrationCreateTable(
 				"DATA_BUCKET",
 				new Column[]{
-					new Column("NAME", "バケット名", new ColumnType(ColumnType.Name.Varchar, 10), ColumnConstraints.PrimaryKey)
+					new Column("ID", "バケットID", new ColumnType(ColumnType.Name.BigInt), ColumnConstraints.PrimaryKey),
+					new Column("NAME", "バケット名", new ColumnType(ColumnType.Name.Varchar, 10), ColumnConstraints.None)
+				},
+				new UniqueColumn[] {
+					new UniqueColumn("uq_data_bucket_name", new String[] { "NAME" })
 				}
 			)
 		);
@@ -199,6 +203,29 @@ public class Main {
 			//処理済みにしたWebP可逆等を遡及圧縮の対象へ戻す。アニメーション・アルファ付き非可逆は
 			//再試行1回で再び処理済みになる
 			new MigrationSQLSCript("UPDATE `DATA_FILE` SET `IS_COMPRESSED` = FALSE WHERE `COMPRESS` = 0 AND `MIMETYPE` IN ('image/png', 'image/webp', 'image/bmp');")
+		);
+
+		//V12
+		SQLMigrationer.add(
+			//正規化: リンクがバケット名文字列を複写していたのを、バケットID参照へ変える。
+			//途中で失敗するとバージョンが進まず最初から再実行されるため、各文は再実行可能にする
+			new MigrationSQLSCript("ALTER TABLE `DATA_BUCKET` ADD COLUMN IF NOT EXISTS `ID` BIGINT NOT NULL AUTO_INCREMENT FIRST, ADD KEY IF NOT EXISTS `idx_bucket_id` (`ID`), ADD UNIQUE KEY IF NOT EXISTS `uq_data_bucket_name` (`NAME`);"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_BUCKET` MODIFY `ID` BIGINT NOT NULL AUTO_INCREMENT, DROP PRIMARY KEY, ADD PRIMARY KEY (`ID`);"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD COLUMN IF NOT EXISTS `BUCKET_ID` BIGINT NULL AFTER `FILE`;"),
+			new MigrationSQLSCript("UPDATE `DATA_LINK` l JOIN `DATA_BUCKET` b ON b.`NAME` = l.`BUCKET` SET l.`BUCKET_ID` = b.`ID`;"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` MODIFY `BUCKET_ID` BIGINT NOT NULL COMMENT 'バケットID';"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` DROP FOREIGN KEY IF EXISTS `fk_data_link_bucket`;"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` DROP INDEX IF EXISTS `uq_data_link_name`;"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` DROP COLUMN IF EXISTS `BUCKET`, ADD UNIQUE KEY IF NOT EXISTS `uq_data_link_name` (`BUCKET_ID`, `NAME`);"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` ADD CONSTRAINT `fk_data_link_bucket` FOREIGN KEY (`BUCKET_ID`) REFERENCES `DATA_BUCKET` (`ID`);")
+		);
+
+		//V13
+		SQLMigrationer.add(
+			//正規化: 大半がNULLのS3メタデータ4列を別テーブルへ切り出す
+			new MigrationSQLSCript("CREATE TABLE IF NOT EXISTS `DATA_LINK_METADATA` (`LINK_ID` BIGINT NOT NULL COMMENT 'リンクID', `CONTENT_TYPE` VARCHAR(127) NULL COMMENT 'Content-Type', `CACHE_CONTROL` VARCHAR(255) NULL COMMENT 'Cache-Control', `CONTENT_DISPOSITION` VARCHAR(255) NULL COMMENT 'Content-Disposition', `CONTENT_ENCODING` VARCHAR(64) NULL COMMENT 'Content-Encoding', PRIMARY KEY (`LINK_ID`), CONSTRAINT `fk_data_link_metadata_link` FOREIGN KEY (`LINK_ID`) REFERENCES `DATA_LINK` (`ID`) ON DELETE CASCADE);"),
+			new MigrationSQLSCript("INSERT IGNORE INTO `DATA_LINK_METADATA` (`LINK_ID`, `CONTENT_TYPE`, `CACHE_CONTROL`, `CONTENT_DISPOSITION`, `CONTENT_ENCODING`) SELECT `ID`, `CONTENT_TYPE`, `CACHE_CONTROL`, `CONTENT_DISPOSITION`, `CONTENT_ENCODING` FROM `DATA_LINK` WHERE `CONTENT_TYPE` IS NOT NULL OR `CACHE_CONTROL` IS NOT NULL OR `CONTENT_DISPOSITION` IS NOT NULL OR `CONTENT_ENCODING` IS NOT NULL;"),
+			new MigrationSQLSCript("ALTER TABLE `DATA_LINK` DROP COLUMN IF EXISTS `CONTENT_TYPE`, DROP COLUMN IF EXISTS `CACHE_CONTROL`, DROP COLUMN IF EXISTS `CONTENT_DISPOSITION`, DROP COLUMN IF EXISTS `CONTENT_ENCODING`;")
 		);
 
 		try {
